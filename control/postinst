@@ -111,6 +111,11 @@ echo "src Hominid-Software http://hominidsoftware.com/preware" > $APPS/etc/opkg/
 # Install FeedSpider2 feed
 echo "src/gz FeedSpider2 http://feedspider.net/luneos" > $APPS/etc/opkg/feedspider.conf.new
 
+# The PivotCE feed is no longer offered: remove it when on, or pending from an
+# older version of this script.
+# pivotce.conf.disabled stays: it is off, and LuneOS ships that file itself.
+rm -f $APPS/etc/opkg/pivotce.conf $APPS/etc/opkg/pivotce.conf.new
+
 
 # Install the alpha testing feeds (disabled by default)
 

@@ -54,7 +54,8 @@ On LuneOS, which does not run the install scripts of app packages, Preware 2 add
 itself at its first start (`source/model/luneosFeeds.js`), through `org.webosports.service.ipkg`. It keeps them
 in files named `preware2-*.conf`, and shows only its default feeds and the feeds added in Preware 2, not the
 other feeds LuneOS ships. A default feed LuneOS already ships is used, and turned on, instead of being added a
-second time.
+second time. A feed that is no longer a default (PivotCE) is removed once: deleted if Preware 2 added it, turned
+off again if LuneOS ships it.
 
 On both, `preware.ColumnPanels` (`source/ColumnPanels.js`) keeps the menu on the left and opens the other panels
 in columns to its right (in landscape the list stays next to the package details); on a phone it shows one
