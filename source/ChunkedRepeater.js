@@ -26,6 +26,9 @@ enyo.kind({
         this.built = 0;
         this.buildRows(Math.max(rows, this.firstRows));
         this.render();
+        //a short list on a tall screen can't be scrolled, so no onScroll would
+        //ever build the rest: fill the screen once it is laid out.
+        enyo.asyncMethod(this, "fill");
     },
     //count rows again, with as many built as before: an open list keeps its
     //place (after an install or removal).
@@ -43,17 +46,45 @@ enyo.kind({
             this.built += 1;
         }
     },
-    //adds rows when scroller shows less than three screens before the end of
-    //the rows built.
+    //adds rows while scroller (default: the one the rows are in) shows less
+    //than three screens before the end of the rows built.
+    //Measured on the page (getBoundingClientRect, which sees the touch
+    //scrollers' transforms), not with scroller.getScrollBounds(): with touch
+    //scrolling that stops the scroller, and this runs from its onScroll, so
+    //every flick would stop at once.
     moreIfNear: function (scroller) {
-        var b;
-        if (this.built >= this.count || !this.hasNode()) {
-            return;
-        }
-        b = scroller.getScrollBounds();
-        if (b.top + 3 * b.clientHeight >= b.height) {
+        var node = this.hasNode(), view, remaining;
+        scroller = scroller || this.scroller();
+        view = scroller && scroller.hasNode();
+        while (node && view && this.built < this.count) {
+            //a hidden list (a column not shown) has no height: nothing to fill
+            if (!view.clientHeight) {
+                return;
+            }
+            remaining = node.getBoundingClientRect().bottom - view.getBoundingClientRect().bottom;
+            if (remaining > 2 * view.clientHeight) {
+                return;
+            }
             this.addRows(this.chunkRows);
         }
+    },
+    //the scroller the rows are in.
+    scroller: function () {
+        var c = this.parent;
+        while (c && !(c instanceof enyo.Scroller)) {
+            c = c.parent;
+        }
+        return c;
+    },
+    fill: function () {
+        if (!this.destroyed) {
+            this.moreIfNear();
+        }
+    },
+    //a column shown or resized (ColumnPanels): it may show more rows now.
+    handleResize: function () {
+        this.inherited(arguments);
+        this.fill();
     },
     //the new rows go into the page as one piece of HTML: rendered one at a
     //time, each took longer as the list grew (seconds per few dozen rows on a
