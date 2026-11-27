@@ -124,7 +124,8 @@ enyo.kind({
     setupContentItem: function (inSender, inEvent) {
         var index = inEvent.index,
             item = inEvent.item;
-        item.$.listItem.set("title", this.currentContent[index].name);
+        item.$.listItem.setTitleAndIcon(this.currentContent[index].name,
+            this.currentContent[index].type === "directory" ? "assets/folder.png" : "assets/file.png");
         return true;
     },
     handleBackGesture: function (inSender, inEvent) {

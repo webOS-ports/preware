@@ -386,7 +386,8 @@ enyo.kind({
     },
     //the sort order preference changed: sort the list shown again.
     listSortChanged: function (inSender, inEvent) {
-        this.setListSort(this.$.packagesMenu.defaultSort(this.listName));
+        //the list's own default: a feed's packages open newest first, a category's by title
+        this.setListSort(this.$.packagesMenu.defaultSort(this.$.packagesMenu.sortList || this.listName));
         if (this.isSearching()) {
             this.setSearchSort(this.$.packagesMenu.defaultSort("search"));
         }

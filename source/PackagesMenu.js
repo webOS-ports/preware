@@ -31,6 +31,9 @@ enyo.kind({
     currentFilterFeed: null,
     //"alpha" or "date": how the package list shown is sorted (the toggle under it).
     currentSort: "date",
+    //the list name currentSort's default came from (useDefaultSort): a feed's
+    //or the "All" category's packages sort as "all", other filtered ones as "filtered".
+    sortList: "",
 
     //public components
     published: {
@@ -92,7 +95,7 @@ enyo.kind({
         this.currentFilterType = null;
         this.currentFilterCategory = null;
         this.currentFilterFeed = null;
-        this.currentSort = this.defaultSort("updatable");
+        this.useDefaultSort("updatable");
         this.recomputePackageList();
 
         this.doSelected({name: "updatable", packagesLength: this.availablePackages.length});
@@ -111,7 +114,7 @@ enyo.kind({
         this.currentFilterType = null;
         this.currentFilterCategory = null;
         this.currentFilterFeed = null;
-        this.currentSort = this.defaultSort("installed");
+        this.useDefaultSort("installed");
         this.recomputePackageList();
 
         this.doSelected({name: "installed", packagesLength: this.availablePackages.length});
@@ -121,7 +124,7 @@ enyo.kind({
         this.currentFilterType = null;
         this.currentFilterCategory = null;
         this.currentFilterFeed = null;
-        this.currentSort = this.defaultSort("all");
+        this.useDefaultSort("all");
         this.recomputePackageList();
 
         this.doSelected({name: "all", packagesLength: this.availablePackages.length});
@@ -132,7 +135,7 @@ enyo.kind({
         this.currentFilterType = null;
         this.currentFilterCategory = null;
         this.currentFilterFeed = null;
-        this.currentSort = this.defaultSort("saved");
+        this.useDefaultSort("saved");
         this.recomputePackageList();
 
         this.doSelected({name: "saved", packagesLength: this.availablePackages.length});
@@ -147,7 +150,7 @@ enyo.kind({
         this.currentFilterType = filter.type || null;
         this.currentFilterCategory = filter.category || null;
         this.currentFilterFeed = filter.feed || null;
-        this.currentSort = this.defaultSort((filter.allCategories || filter.feed) ? "all" : "filtered");
+        this.useDefaultSort((filter.allCategories || filter.feed) ? "all" : "filtered");
         this.recomputePackageList();
         this.doSelected({name: "filtered", packagesLength: this.availablePackages.length});
     },
@@ -263,6 +266,12 @@ enyo.kind({
 
 
     //auxillary package handling stuff:
+    //sorts the list shown as listName opens (defaultSort), and remembers
+    //listName for when the preference changes.
+    useDefaultSort: function (listName) {
+        this.sortList = listName;
+        this.currentSort = this.defaultSort(listName);
+    },
     //how a list is sorted when it opens: the "Default sort" preference, or with
     //"Category Default" what the original Preware does: by title for the installed
     //and saved packages and a category's packages, newest first for the others

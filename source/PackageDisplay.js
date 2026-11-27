@@ -313,8 +313,9 @@ enyo.kind({
         for (i = 0; i < inEvent.choices.length; i += 1) {
             c = inEvent.choices[i];
             this.$.ActionButtons.createComponent({kind: "onyx.Button", value: c.value,
+                classes: c.classes || "",
                 style: "display: block; width: 100%; margin-top: 10px;", content: c.label,
-                ontap: "actionButtonTapped"}, {owner: this}).addClass(c.classes || "");
+                ontap: "actionButtonTapped"}, {owner: this});
         }
         this.$.ActionButtons.render();
         this.actionCallback = inEvent.callback;
