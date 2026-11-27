@@ -45,10 +45,13 @@ enyo.kind({
     //the title keeps its indent (list-item-has-icon) with or without an icon, so
     //all titles of a package list line up. Many feed icons are hosted on sites
     //that are gone: a broken icon hides itself.
+    //The icon URL comes from the feed: it goes into an attribute, so its quotes
+    //are escaped too (enyo.dom.escape only does & < >), or a feed could end the
+    //src and add its own onerror.
     update: function() {
         var html = "";
         if (this.iconSrc) {
-            html += "<img src=\"" + enyo.dom.escape(this.iconSrc) + "\" style=\"display: inline-block; height: 100%; margin-right: 8px;\"" +
+            html += "<img src=\"" + enyo.dom.escape(this.iconSrc).replace(/"/g, "&quot;").replace(/'/g, "&#39;") + "\" style=\"display: inline-block; height: 100%; margin-right: 8px;\"" +
                 " onerror=\"this.style.display='none'\">";
         }
         html += "<div class=\"list-item-title\" style=\"display: inline-block; position: absolute; margin-top: 6px;\">" +
