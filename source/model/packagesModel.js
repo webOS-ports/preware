@@ -350,19 +350,12 @@ enyo.singleton({
             newPkg.location = url + '/' + newPkg.filename;
         }
 
-        // the feeds the package was found in (none: only in the status file)
-        newPkg.feedUrls = url ? [url] : [];
+        // the feed the package's location (what gets installed) was listed in;
+        // none for a package only in the status file
+        newPkg.locationFeed = (newPkg.location && url) ? url : false;
 
         // look for a previous package with the same name
         pkgNum = this.packageInList(newPkg.pkg);
-        if (pkgNum !== false) {
-            (this.packages[pkgNum].feedUrls || []).forEach(function (u) {
-                if (newPkg.feedUrls.indexOf(u) === -1) {
-                    newPkg.feedUrls.push(u);
-                }
-            });
-            this.packages[pkgNum].feedUrls = newPkg.feedUrls;
-        }
         if (pkgNum === false) {
             // add this package to global app list
             this.packages.push(newPkg);

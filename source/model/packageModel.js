@@ -58,6 +58,7 @@ enyo.kind({
             this.size =                      false;
             this.filename =                  (infoObj && infoObj.filename ? infoObj.filename : false);
             this.location =                  (infoObj && infoObj.location ? infoObj.location : false);
+            this.locationFeed =              false; //the feed location was listed in, see PackagesModel.loadPackage
             this.hasUpdate =                 false;
             this.icon =                      false;
             this.iconImg =                   {object: false, loading: false, loaded: false, target: false, local: false};
@@ -404,7 +405,10 @@ enyo.kind({
             this.maintUrl             =     this.maintUrl             || pkg.maintUrl;
             this.size                 =     this.size                 || pkg.size;
             this.filename             =     this.filename             || pkg.filename;
-            this.location             =     this.location             || pkg.location;
+            if (!this.location) { //the location and the feed it is from go together
+                this.location = pkg.location;
+                this.locationFeed = pkg.locationFeed;
+            }
             this.price                =     this.price                || pkg.price;
             this.homepage             =     this.homepage             || pkg.homepage;
             this.license              =     this.license              || pkg.license;
@@ -698,14 +702,14 @@ enyo.kind({
 
     //whether dependencies may be taken from this package. On LuneOS only from
     //LuneOS feeds: the default feeds (preware.LuneOSFeeds) are the legacy webOS
-    //ones, whose libraries are built for the old devices.
+    //ones, whose libraries are built for the old devices. What counts is the
+    //feed of the location that would be installed: a package in a LuneOS feed
+    //and in a default feed installs from whichever had the newer version.
     isDependencySource: function () {
         if (preware.Platform.isLegacy) {
             return true;
         }
-        return (this.feedUrls || []).some(function (u) {
-            return !preware.LuneOSFeeds.defaultFeedFor(u);
-        });
+        return !!this.locationFeed && !preware.LuneOSFeeds.defaultFeedFor(this.locationFeed);
     },
 
     getDependencies: function (justNeeded) {
