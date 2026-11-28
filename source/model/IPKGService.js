@@ -101,7 +101,9 @@ enyo.singleton({
     isOwnConfig: function (config) {
         return this.configFile(config).indexOf(this.configPrefix) === 0;
     },
-    list_configs: function (callback) {
+    //all: every config file as it is, with no ownConfigs (LuneOS), for
+    //preware.LuneOSFeeds.dropFeeds; it does not change configFiles.
+    list_configs: function (callback, all) {
         var self = this;
         return this.doServiceCall(function (payload) {
             //LuneOS's stock service answers an empty feed folder (a fresh phone)
@@ -109,7 +111,7 @@ enyo.singleton({
             if (payload && payload.returnValue !== false && !payload.configs) {
                 payload.configs = [];
             }
-            if (self.configPrefix && payload && payload.configs) {
+            if (self.configPrefix && !all && payload && payload.configs) {
                 payload.configs = self.ownConfigs(payload.configs);
             }
             if (callback) {
@@ -148,8 +150,12 @@ enyo.singleton({
         return configs;
     },
     setConfigState: function (callback, config, enabled) {
+        return this.setConfigFileState(callback, this.configFile(config), enabled);
+    },
+    //the same for a config file named as list_configs(.., true) lists it.
+    setConfigFileState: function (callback, file, enabled) {
         var params = {
-            config: this.configFile(config),
+            config: file,
             enabled: enabled
         };
         return this.doServiceCall(callback, "setConfigState", params);
@@ -273,9 +279,13 @@ enyo.singleton({
         return this.doServiceCall(callback, "addConfig", params);
     },
     deleteConfig: function (callback, config, name) {
+        return this.deleteConfigFile(callback, this.configFile(config), name);
+    },
+    //the same for a config file named as list_configs(.., true) lists it.
+    deleteConfigFile: function (callback, file, name) {
         var params = {
             subscribe: true,
-            config: this.configFile(config),
+            config: file,
             name: name
         };
         return this.doServiceCall(callback, "deleteConfig", params);

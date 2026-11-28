@@ -51,6 +51,8 @@ enyo.singleton({
 
                     // LuneOS: the default feeds have been added (preware.LuneOSFeeds)
                     luneosFeedsSetUp: false,
+                    // LuneOS: the feeds no longer offered are gone (preware.LuneOSFeeds.dropFeeds)
+                    luneosFeedsDropped: false,
 
                     // Saved Package List: a one-time snapshot of what was installed the
                     // first time Preware 2 loaded packages, for restoring after a reflash.

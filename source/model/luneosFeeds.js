@@ -25,33 +25,121 @@ enyo.singleton({
         {config: "optware.conf", name: "optware", url: "http://ipkg.preware.net/feeds/optware/all", gzip: true},
         {config: "precentral-weboslives.conf", name: "precentral", url: "http://weboslives.eu/feeds/precentral", gzip: true},
         {config: "precentral-themes.conf", name: "precentral-themes", url: "http://ipkg.preware.net/feeds/precentral-themes", gzip: true},
-        {config: "pivotce.conf", name: "pivotce", url: "http://feed.pivotce.com", gzip: true},
         {config: "webos-internals.conf", name: "webosinternals", url: "http://ipkg.preware.net/feeds/webos-internals/all", gzip: true},
         {config: "woce.conf", name: "woce", url: "http://ipkg.preware.net/feeds/woce", gzip: true},
         {config: "modernize.conf", name: "modernize", url: "http://stacks.webosarchive.org/feeds/modernize/ipkgs", gzip: true}
     ],
+    //feeds Preware 2 offered before and no longer does (see dropFeeds).
+    //legacy/pmPostInstall.script removes the same ones on legacy webOS.
+    droppedFeeds: [
+        {name: "pivotce", url: "http://feed.pivotce.com"}
+    ],
 
+    //a feed URL without what doesn't tell feeds apart (http or https, a
+    //trailing slash, case).
+    feedKey: function (url) {
+        return String(url).toLowerCase().replace(/^https?:\/\//, "").replace(/\/+$/, "");
+    },
     //the default feed a feed URL belongs to (http or https), or undefined.
     defaultFeedFor: function (url) {
-        var key = function (u) {
-                return String(u).toLowerCase().replace(/^https?:\/\//, "").replace(/\/+$/, "");
-            },
-            i;
+        var i;
         for (i = 0; i < this.feeds.length; i += 1) {
-            if (key(this.feeds[i].url) === key(url)) {
+            if (this.feedKey(this.feeds[i].url) === this.feedKey(url)) {
                 return this.feeds[i];
             }
         }
+    },
+    isDroppedFeed: function (url) {
+        var key = this.feedKey(url);
+        return this.droppedFeeds.some(function (f) {
+            return this.feedKey(f.url) === key;
+        }, this);
     },
 
     // Sets the default feeds up, once. Calls back with true when it changed
     // any: they have not been downloaded yet.
     setUp: function (callback) {
-        if (preware.Platform.isLegacy || preware.PrefCookie.get().luneosFeedsSetUp) {
+        if (preware.Platform.isLegacy) {
             callback(false);
             return;
         }
-        preware.IPKGService.list_configs(this.gotConfigs.bind(this, callback));
+        this.dropFeeds(function () {
+            if (preware.PrefCookie.get().luneosFeedsSetUp) {
+                callback(false);
+                return;
+            }
+            preware.IPKGService.list_configs(this.gotConfigs.bind(this, callback));
+        }.bind(this));
+    },
+
+    // Once: the feeds no longer offered (droppedFeeds) go. One Preware 2 added
+    // (preware2-*.conf) is deleted. One LuneOS ships is turned off: LuneOS
+    // ships it off (pivotce.conf.disabled, from org.webosports.service.ipkg),
+    // and Preware 2 turned it on as a default feed; the file is LuneOS's, so it
+    // stays. Either way Preware 2 no longer shows it (IPKGService.ownConfigs).
+    // Calls done when finished, also when it could not: then it tries again
+    // at the next start.
+    dropFeeds: function (done) {
+        if (preware.PrefCookie.get().luneosFeedsDropped) {
+            done();
+            return;
+        }
+        preware.IPKGService.list_configs(function (payload) {
+            var todo = [], prefix = preware.IPKGService.configPrefix;
+            if (!payload || !payload.configs) {
+                console.error("LuneOSFeeds: cannot list the feeds to drop, trying again at the next start: " + JSON.stringify(payload));
+                done();
+                return;
+            }
+            payload.configs.forEach(function (c) {
+                //"src/gz <name> <url>"
+                var line = String(c.contents || "").split("<br>")[0].split(" ");
+                if (!this.isDroppedFeed(line[2] || "")) {
+                    return;
+                }
+                if (c.config.indexOf(prefix) === 0) {
+                    todo.push({file: c.config, name: line[1] || "feed", remove: true});
+                } else if (c.enabled) {
+                    todo.push({file: c.config});
+                }
+            }, this);
+            this.dropNext(todo, 0, true, done);
+        }.bind(this), true);
+    },
+    dropNext: function (todo, index, allDone, done) {
+        var self = this, step = todo[index], finished = false,
+            next = function (ok) {
+                if (finished) {
+                    return;
+                }
+                finished = true;
+                self.dropNext(todo, index + 1, allDone && ok, done);
+            };
+
+        if (!step) {
+            if (allDone) {
+                preware.PrefCookie.put("luneosFeedsDropped", true);
+            }
+            done();
+            return;
+        }
+
+        if (step.remove) {
+            console.log("LuneOSFeeds: deleting " + step.file + ", a feed no longer offered");
+            preware.IPKGService.deleteConfigFile(function (payload) {
+                if (!payload || payload.returnValue === false || payload.stage === "failed") {
+                    console.error("LuneOSFeeds: could not delete " + step.file + ": " + JSON.stringify(payload));
+                    next(false);
+                } else if (payload.stage === "completed") {
+                    next(true);
+                }
+            }, step.file, step.name);
+        } else {
+            console.log("LuneOSFeeds: turning off " + step.file + ", a feed no longer offered");
+            preware.IPKGService.setConfigFileState(function (payload) {
+                next(!!payload && payload.returnValue !== false);
+            }, step.file, false);
+        }
     },
     gotConfigs: function (callback, payload) {
         var existing = {}, todo = [], i, c;
