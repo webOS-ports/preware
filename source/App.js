@@ -29,6 +29,7 @@ enyo.kind({
             onCoreNaviDragFinish: "handleCoreNaviDragFinish",
             onLaunchedWithInstallRequest: "handleLaunchInstallRequest",
             onPackageActionRequired: "handlePackageActionRequired",
+            onPackageConfirmRequired: "handlePackageConfirmRequired",
             onUpdateFeedsFinished: "checkResourceHandler",
             onAskUpdateFeeds: "askUpdateFeeds",
             onrelaunch: "handleRelaunch",
@@ -57,6 +58,8 @@ enyo.kind({
         {name: "LunaManagerDialog", kind: "LunaManagerDialog"},
         {name: "InstallPackageDialog", kind: "InstallPackageDialog", onHide: "installDialogHidden"},
         {name: "RestartDialog", kind: "Preware.ChoiceDialog", title: $L("Restart Required"), onAction: "restartAccepted", onDismiss: "restartDeclined"},
+        {name: "ConfirmInstallDialog", kind: "Preware.ChoiceDialog", title: $L("Install This Package?"), okLabel: $L("Install"),
+            onAction: "confirmInstallAccepted", onDismiss: "confirmInstallDeclined"},
         {name: "UpdateFeedsDialog", kind: "Preware.ChoiceDialog", title: $L("Update Feeds"), okLabel: $L("Update"), okClasses: "onyx-affirmative", cancelLabel: $L("Not Now"),
             body: $L("Check the feeds for new and updated packages now?"), onAction: "updateFeedsYes", onDismiss: "updateFeedsNo"},
                 {name: "ResourceHandlerDialog", kind: "Preware.ChoiceDialog", title: $L("FileType Association"), onAction: "resourceHandlerAccepted", onDismiss: "resourceHandlerDeclined"},
@@ -85,6 +88,10 @@ enyo.kind({
     handleBackGesture: function (inSender, inEvent) {
         if (this.$.ManageFeedsDialog.get('showing')) {
             this.$.AppPanels.doReloadList();
+        }
+        //back on the install question is "no": the install waits for an answer
+        if (this.$.ConfirmInstallDialog.get('showing')) {
+            this.confirmInstallDeclined();
         }
         //hide possible open dialogs on back gesture?
         this.$.SettingsDialog.hide();
@@ -145,7 +152,7 @@ enyo.kind({
         }
     },
     dialogShowing: function () {
-        var names = ["SettingsDialog", "ManageFeedsDialog", "LunaManagerDialog", "InstallPackageDialog", "RestartDialog",
+        var names = ["SettingsDialog", "ManageFeedsDialog", "LunaManagerDialog", "InstallPackageDialog", "RestartDialog", "ConfirmInstallDialog",
                      "ResourceHandlerDialog", "UpdateFeedsDialog", "appMenu"], i;
         for (i = 0; i < names.length; i += 1) {
             if (this.$[names[i]] && this.$[names[i]].showing) {
@@ -214,6 +221,33 @@ enyo.kind({
         this.pendingAction = inEvent.callback;
         this.$.RestartDialog.set("body", inEvent.message);
         this.$.RestartDialog.show();
+    },
+    handlePackageConfirmRequired: function (inSender, inEvent) {
+        if (this.pendingConfirm) {
+            //one question at a time: an older one is answered "no"
+            this.pendingConfirm("cancel");
+        }
+        this.pendingConfirm = inEvent.callback;
+        this.$.ConfirmInstallDialog.set("body", inEvent.message);
+        this.$.ConfirmInstallDialog.show();
+    },
+    confirmInstallAccepted: function () {
+        var cb = this.pendingConfirm;
+        this.$.ConfirmInstallDialog.hide();
+        this.pendingConfirm = null;
+        if (cb) {
+            cb("ok");
+        }
+        return true;
+    },
+    confirmInstallDeclined: function () {
+        var cb = this.pendingConfirm;
+        this.$.ConfirmInstallDialog.hide();
+        this.pendingConfirm = null;
+        if (cb) {
+            cb("cancel");
+        }
+        return true;
     },
     restartAccepted: function () {
         this.$.RestartDialog.hide();
