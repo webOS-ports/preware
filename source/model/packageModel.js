@@ -700,18 +700,6 @@ enyo.kind({
         return false;
     },
 
-    //whether dependencies may be taken from this package. On LuneOS only from
-    //LuneOS feeds: the default feeds (preware.LuneOSFeeds) are the legacy webOS
-    //ones, whose libraries are built for the old devices. What counts is the
-    //feed of the location that would be installed: a package in a LuneOS feed
-    //and in a default feed installs from whichever had the newer version.
-    isDependencySource: function () {
-        if (preware.Platform.isLegacy) {
-            return true;
-        }
-        return !!this.locationFeed && !preware.LuneOSFeeds.defaultFeedFor(this.locationFeed);
-    },
-
     getDependencies: function (justNeeded) {
         var returnArray = [], d, p;
 
@@ -720,8 +708,9 @@ enyo.kind({
 
                 if (preware.PackagesModel.packages.length > 0) {
                     for (p = 0; p < preware.PackagesModel.packages.length; p += 1) {
-                        if (preware.PackagesModel.packages[p].pkg === this.depends[d].pkg &&
-                                preware.PackagesModel.packages[p].isDependencySource()) {
+                        // From any feed, the legacy webOS ones included: most of their
+                        // packages are JS apps and services that work on LuneOS.
+                        if (preware.PackagesModel.packages[p].pkg === this.depends[d].pkg) {
                             //alert(preware.PackagesModel.packages[p].title);
                             //for (var t in this.depends[d]) alert(t + ': ' + this.depends[d][t]);
 

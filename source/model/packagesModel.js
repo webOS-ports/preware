@@ -386,7 +386,11 @@ enyo.singleton({
 
         if (this.packages.length > 0) {
             for (p = 0; p < this.packages.length; p += 1) {
-                if (this.packages[p].title === 'This is a webOS application.' || this.packages[p].type === 'Unknown') {
+                // Only installed packages: the scan reads the package's own appinfo.json and
+                // opkg control file, which a package that is only in a feed does not have,
+                // so for those it only costs two failing service calls each at every start.
+                if (this.packages[p].isInstalled &&
+                        (this.packages[p].title === 'This is a webOS application.' || this.packages[p].type === 'Unknown')) {
                     this.unknown[this.unknownCount] = p;
                     this.unknownCount += 1;
                 }
