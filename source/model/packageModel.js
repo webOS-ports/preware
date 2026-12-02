@@ -1015,7 +1015,7 @@ enyo.kind({
 
         try {
             // log payload for display
-            preware.IPKGService.logPayload(payload);
+            preware.IPKGService.logPayload(preware.IPKGService.markFailure(payload));
 
             if (!payload) {
                 msg = $L("Error Installing: Communication Error");
@@ -1026,7 +1026,7 @@ enyo.kind({
                     msgError = true;
                 }
                 if (payload.stage === "failed") {
-                    msg = $L("Error Installing: ") + preware.IPKGService.getIPKLog();
+                    msg = $L("Error Installing: ") + preware.IPKGService.getLastError();
                     msgError = true;
                 } else if (payload.stage === "status") {
                     this.doProgressMessage({message: $L("Downloading / Installing<br />") + payload.status});
@@ -1095,7 +1095,7 @@ enyo.kind({
         var msg, msgError;
         try {
             // log payload for display
-            preware.IPKGService.logPayload(payload);
+            preware.IPKGService.logPayload(preware.IPKGService.markFailure(payload));
 
             if (!payload) {
                 msg = $L("Error Updating: Communication Error");
@@ -1106,7 +1106,7 @@ enyo.kind({
                     msgError = true;
                 }
                 if (payload.stage === "failed") {
-                    msg = $L("Error Updating: " + preware.IPKGService.getIPKLog());
+                    msg = $L("Error Updating: ") + preware.IPKGService.getLastError();
                     msgError = true;
                 } else if (payload.stage === "status") {
                     this.doProgressMessage({message: $L("Downloading / Updating<br />") + payload.status});
@@ -1178,18 +1178,18 @@ enyo.kind({
         var msg, msgError;
         try {
             // log payload for display
-            preware.IPKGService.logPayload(payload);
+            preware.IPKGService.logPayload(preware.IPKGService.markFailure(payload));
 
             if (!payload) {
                 msg = $L("Error Removing: Communication Error");
                 msgError = true;
             } else {
                 if (!payload.returnValue) {
-                    msg = $L("Error Removing: " + preware.IPKGService.getIPKLog());
+                    msg = $L("Error Removing: ") + preware.IPKGService.getLastError();
                     msgError = true;
                 }
                 if (payload.stage === "failed") {
-                    msg = $L("Error Removing: See IPKG Log");
+                    msg = $L("Error Removing: ") + preware.IPKGService.getLastError();
                     msgError = true;
                 } else if (payload.stage === "status") {
                     console.error("assistant.displayAction not yet replaced, logging instead");

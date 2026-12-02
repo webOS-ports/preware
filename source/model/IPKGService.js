@@ -54,11 +54,37 @@ enyo.singleton({
             };
 
         //console.log("Complete request: luna-send -n 10 " + this.identifier + "/" + method + " '" + JSON.stringify(parameters)  + "'");
+        if (subscribe) {
+            // A failed step of a subscribed action (the legacy ipkgservice's
+            // stage "postinst", "remove" or "delete": returnValue false) is not
+            // its end: the service goes on (e.g. reverts the install) and ends
+            // with "failed" or "completed". Pass the step on without failing the
+            // request, which would end it (enyo.Async uses each handler once).
+            request.serviceFailure = function (inError) {
+                if (inError && inError.stage && inError.stage !== "confirm" && !finished({stage: inError.stage})) {
+                    console.error("IPKGService: failed step: " + JSON.stringify(inError));
+                    if (callback) {
+                        callback(inError);
+                    }
+                    return;
+                }
+                enyo.ServiceRequest.prototype.serviceFailure.apply(this, arguments);
+            };
+        }
         this.activeRequests[id] = request;
         request.response(generalSuccess);
         request.error(generalFailure);
         request.go(parameters);
         return request;
+    },
+    //A failure without a stage (e.g. the bus could not reach the service) is
+    //the end of the action as much as stage "failed": mark it so, or the
+    //install/update/remove handlers wait for a stage that never comes.
+    markFailure: function (payload) {
+        if (payload && payload.returnValue === false && !payload.stage && !this.isNotRunning(payload)) {
+            payload.stage = "failed";
+        }
+        return payload;
     },
     //true if the payload says the package manager service is not available.
     isNotRunning: function (payload) {
@@ -296,8 +322,13 @@ enyo.singleton({
     logClear: function () {
         this.log = "";
         this.logNum = 1;
+        this.lastError = null;
     },
     logPayload: function (payload, stage) {
+        // the step that failed, for getLastError (the final "failed" reply carries no text)
+        if (payload && payload.returnValue === false && (payload.errorText || (payload.stdErr && payload.stdErr.length))) {
+            this.lastError = payload;
+        }
         if ((payload.stage && (payload.stage !== "status") && (payload.stage !== "complete")) || stage) {
             var s, stdPlus;
             this.log += '<div class="container ' + (this.logNum % 2 ? 'one' : 'two') + '">';
@@ -349,5 +380,22 @@ enyo.singleton({
     },
     getIPKLog: function () {
         return this.log;
+    },
+    //What went wrong, short enough for the message box: the last lines the
+    //failed step wrote to stderr (e.g. a postinst's), else its errorText,
+    //else the whole log. As HTML, the service's text escaped.
+    getLastError: function () {
+        var e = this.lastError, lines;
+        if (!e) {
+            return this.log;
+        }
+        lines = (e.stdErr || []).filter(function (l) {
+            return l && l.indexOf("(offline root mode: not running ") === -1;
+        }).slice(-3);
+        if (lines.length) {
+            return (e.stage && e.stage !== "failed" ? enyo.dom.escape(e.stage) + " " + $L("failed") + ": " : "") +
+                lines.map(function (l) { return enyo.dom.escape(l); }).join("<br />");
+        }
+        return enyo.dom.escape(e.errorText || "") || this.log;
     }
 });
