@@ -2009,7 +2009,13 @@ static appinstaller_result appinstaller_remove(LSMessage *message, const char *p
 }
 
 static bool do_install_package(LSMessage *message, const char *filename, const char *pkg, const char *url, bool useSvc);
-static bool install_staged(LSMessage *message, const char *pathname, const char *pkg, bool useSvc);
+static bool install_staged(LSMessage *message, const char *pathname, const char *pkg, bool useSvc,
+			   bool insecure);
+static int fetch_and_stage(LSMessage *message, const char *filename, const char *url,
+			   char *staged, size_t staged_len, bool *insecure);
+static int check_staged(LSMessage *message, const char *pathname, char *package, size_t package_len,
+			ipk_findings *found, bool insecure);
+bool do_remove(LSMessage *message, const char *package, bool replace, bool *removed);
 
 //
 // Install a package, then remove the file if it was downloaded for this: once
@@ -2017,32 +2023,64 @@ static bool install_staged(LSMessage *message, const char *pathname, const char 
 // it. A package the caller already had in /media/internal/.developer, given
 // as a file:// URL there, is installed in place and left alone.
 //
-bool do_install(LSMessage *message, const char *filename, const char *pkg, const char *url, bool useSvc) {
-  bool result = do_install_package(message, filename, pkg, url, useSvc);
-
+// Remove the file a package was downloaded to, unless the user put it there.
+static void drop_download(const char *filename, const char *url) {
   // filename is only a file name of ours when it passed fetch_safe_name().
   if (fetch_safe_name(filename) && strncmp(url, "file:///media/internal/.developer/", 34)) {
     char pathname[MAXNAMLEN];
     snprintf(pathname, sizeof(pathname), "/media/internal/.developer/%s", filename);
     unlink(pathname);
   }
+}
 
+bool do_install(LSMessage *message, const char *filename, const char *pkg, const char *url, bool useSvc) {
+  bool result = do_install_package(message, filename, pkg, url, useSvc);
+  drop_download(filename, url);
   return result;
+}
+
+//
+// Replace an installed package: download and check the new one first, so that
+// a refused package, or one the user has yet to confirm, leaves the installed
+// version in place; then remove the old one and install the new.
+//
+static void do_replace(LSMessage *message, const char *filename, const char *pkg, const char *url, bool useSvc) {
+  char staged[MAXNAMLEN];
+  bool insecure = false;
+  int r = fetch_and_stage(message, filename, url, staged, sizeof(staged), &insecure);
+  if (r > 0) {
+    char package[MAXNAMLEN];
+    ipk_findings found;
+    if (check_staged(message, staged, package, sizeof(package), &found, insecure) > 0) {
+      bool removed = false;
+      if (do_remove(message, pkg, true, &removed) && removed)
+	install_staged(message, staged, pkg, useSvc, insecure);
+    }
+    unlink(staged);
+  }
+  drop_download(filename, url);
 }
 
 //
 // Where packages are copied before they are checked and installed: on the
 // apps partition, so an app-sized package fits, and readable by root only.
 //
-//
 // appinstalld (installSvc) takes the first ".ipk" in the path for the file's
 // extension, so the directory name must not contain ".ipk" anywhere: the
 // earlier ".ipkg-staging" made it refuse every package as "invalid ipkUrl".
 #define STAGING_DIR "/media/cryptofs/apps/.preware-staging"
 
-static bool do_install_package(LSMessage *message, const char *filename, const char *pkg, const char *url, bool useSvc) {
+//
+// Download the package (or take it from /media/internal/.developer) and copy
+// it to where only root can change it; the copy's path goes to staged.
+// Returns 1 when staged, 0 when a refusal or failure was replied, -1 on a bus
+// error.
+//
+static int fetch_and_stage(LSMessage *message, const char *filename, const char *url,
+			   char *staged, size_t staged_len, bool *insecure) {
   LSError lserror;
   LSErrorInit(&lserror);
+  *insecure = false;
 
   char pathname[MAXNAMLEN + 64];
 
@@ -2050,18 +2088,27 @@ static bool do_install_package(LSMessage *message, const char *filename, const c
     // Only a file directly in /media/internal/.developer.
     if (!fetch_developer_path(url, pathname, sizeof(pathname))) {
       if (!refuse_fetch(message, false, "Refusing a file URL outside /media/internal/.developer")) goto end;
-      return true;
+      return 0;
     }
   }
   else {
     char why[256];
     if (!fetch_safe_name(filename)) {
       if (!refuse_fetch(message, false, "Refusing an invalid package file name")) goto end;
-      return true;
+      return 0;
     }
     if (!fetch_url_allowed(url, FETCH_FEED_CONF_DIR, why, sizeof(why))) {
-      if (!refuse_fetch(message, false, why)) goto end;
-      return true;
+      // A package link from outside the feeds over plain http, such as the
+      // webOS Archive's App Catalog hands over (appstorage.webosarchive.org
+      // has no https): it is downloaded, and then installed only once the
+      // user confirms it (check_staged), as it may have been changed on the
+      // way.  Nothing is unpacked or installed before that.
+      bool https = true;
+      if (!fetch_url_parse(url, &https, NULL, 0) || https) {
+	if (!refuse_fetch(message, false, why)) goto end;
+	return 0;
+      }
+      *insecure = true;
     }
     snprintf(pathname, sizeof(pathname), "%s%s", FETCH_DEVELOPER_DIR, filename);
 
@@ -2069,45 +2116,174 @@ static bool do_install_package(LSMessage *message, const char *filename, const c
 
     curl_result r = run_curl(run_command_buffer, esc_buffer, buffer, false, message, FETCH_HEAD, url, NULL);
     if (r == CURL_LS_ERROR) goto end;
-    if (r == CURL_FAILED) return false;
+    if (r == CURL_FAILED) return -1;  // as before: the HEAD failure was replied
 
     /* Download the package */
 
     r = run_curl(run_command_buffer, esc_buffer, buffer, false, message, FETCH_DOWNLOAD, url, pathname);
     if (r == CURL_LS_ERROR) goto end;
-    if (r == CURL_FAILED) return true;
+    if (r == CURL_FAILED) return 0;
   }
 
   /* Copy the package to where only root can change it */
 
   // /media/internal is writable by everyone: checking the file there and
   // then installing it would let it be swapped in between.
-  char staged[MAXNAMLEN];
   char stage_error[256];
-  if (!ipk_stage(pathname, STAGING_DIR, staged, sizeof(staged), stage_error, sizeof(stage_error))) {
+  if (!ipk_stage(pathname, STAGING_DIR, staged, staged_len, stage_error, sizeof(stage_error))) {
     fprintf(stderr, "Cannot stage %s: %s\n", pathname, stage_error);
     snprintf(buffer, MAXBUFLEN,
 	     "{\"returnValue\": false, \"errorCode\": -1, \"errorText\": \"%s\", \"stage\": \"failed\"}",
 	     json_escape_str(stage_error));
     if (!LSMessageRespond(message, buffer, &lserror)) goto error;
-    return true;
+    return 0;
   }
 
-  bool result = install_staged(message, staged, pkg, useSvc);
-  unlink(staged);
-  return result;
+  return 1;
  error:
   LSErrorPrint(&lserror, stderr);
   LSErrorFree(&lserror);
  end:
+  return -1;
+}
+
+static bool do_install_package(LSMessage *message, const char *filename, const char *pkg, const char *url, bool useSvc) {
+  char staged[MAXNAMLEN];
+  bool insecure = false;
+  int r = fetch_and_stage(message, filename, url, staged, sizeof(staged), &insecure);
+  if (r <= 0) return r == 0;
+  bool result = install_staged(message, staged, pkg, useSvc, insecure);
+  unlink(staged);
+  return result;
+}
+
+//
+// Run a package's maintainer script (opkg leaves them to us with -o) as root,
+// without a shell around it, the way opkg would: the offline root set and /
+// writable, since legacy scripts write there.  The root goes in both names:
+// webOS's ipkg set IPKG_OFFLINE_ROOT, which is what legacy feed packages use
+// (e.g. cp $IPKG_OFFLINE_ROOT/usr/lib/...), and opkg sets OPKG_OFFLINE_ROOT.
+// Replies with stage.
+//
+static bool run_package_script(LSMessage *message, const char *script, const char *stage) {
+  LSError lserror;
+  LSErrorInit(&lserror);
+
+  if (system("/bin/mount -o remount,rw /") != 0) {
+    fprintf(stderr, "Unable to remount / read-write\n");
+  }
+
+  char *const argv[] = { "/usr/bin/env", "IPKG_OFFLINE_ROOT=/media/cryptofs/apps",
+			 "OPKG_OFFLINE_ROOT=/media/cryptofs/apps", "/bin/sh", (char *)script, NULL };
+  char display[MAXLINLEN];
+  snprintf(display, sizeof(display),
+	   "IPKG_OFFLINE_ROOT=/media/cryptofs/apps OPKG_OFFLINE_ROOT=/media/cryptofs/apps /bin/sh %s", script);
+
+  strcpy(run_command_buffer, "{\"stdOut\": [");
+  if (run_argv_r(run_command_buffer, esc_buffer, buffer, false, display, argv, message, passthrough)) {
+    size_t used = strlen(run_command_buffer);
+    snprintf(run_command_buffer + used, MAXBUFLEN - used, "], \"returnValue\": true, \"stage\": \"%s\"}", stage);
+    if (!LSMessageRespond(message, run_command_buffer, &lserror)) {
+      LSErrorPrint(&lserror, stderr);
+      LSErrorFree(&lserror);
+    }
+    return true;
+  }
+  strcat(run_command_buffer, "]");
+  char extra[64];
+  snprintf(extra, sizeof(extra), "\"stage\": \"%s\"", stage);
+  report_command_failure(message, display, run_command_buffer+11, extra);
   return false;
+}
+
+//
+// Whether the caller confirmed a package that runs scripts or writes outside
+// its own directories: {"confirmed": true} in the install request, sent by
+// Preware once the user has accepted what the "confirm" stage listed.
+//
+static bool request_confirmed(LSMessage *message) {
+  json_object *object = json_tokener_parse(LSMessageGetPayload(message));
+  if (!object) return false;
+  json_object *c = json_object_object_get(object, "confirmed");
+  bool yes = c && json_object_is_type(c, json_type_boolean) && json_object_get_boolean(c);
+  json_object_put(object);
+  return yes;
+}
+
+//
+// Check the staged package at pathname (ipk_check.h).  A package is refused,
+// before anything is unpacked, for anything that could reach beyond the apps
+// partition or write through links.  Maintainer scripts, which run as root,
+// and files outside the package's own directories are what legacy feeds are
+// full of: those are listed in a "confirm" reply, and allowed only when the
+// request says {"confirmed": true}.  So is a package downloaded over plain
+// http from outside the configured feeds (insecure), even with nothing else
+// to list.
+// Returns 1 to go on (package and found filled in), 0 when a refusal or the
+// "confirm" reply was sent, -1 on a bus error.
+//
+static int check_staged(LSMessage *message, const char *pathname, char *package, size_t package_len,
+			ipk_findings *found, bool insecure) {
+  LSError lserror;
+  LSErrorInit(&lserror);
+
+  char check_error[512];
+  ipk_result checked = ipk_check_flags(pathname, IPK_ALLOW_SCRIPTS | IPK_ALLOW_OUTSIDE,
+				       package, package_len, found, check_error, sizeof(check_error));
+  if (checked != IPK_OK) {
+    fprintf(stderr, "Refusing %s: %s\n", pathname, check_error);
+    snprintf(buffer, MAXBUFLEN,
+	     "{\"returnValue\": false, \"errorCode\": -1, \"errorText\": \"%s\", \"stage\": \"failed\"}",
+	     json_escape_str(check_error));
+    if (!LSMessageRespond(message, buffer, &lserror)) goto error;
+    return 0;
+  }
+
+  bool has_scripts = found->scripts[0] != '\0';
+  if (!has_scripts && !found->warnings && !insecure) return 1;
+  if (request_confirmed(message)) {
+    fprintf(stderr, "Installing %s as confirmed: scripts [%s], warnings %u, plain http %d\n",
+	    package, found->scripts, found->warnings, insecure);
+    return 1;
+  }
+
+  // The script names are [a-z,] only; the example comes from the package.
+  char scripts_json[128] = "";
+  for (const char *p = found->scripts; *p; ) {
+    const char *e = strchr(p, ',');
+    size_t l = e ? (size_t)(e - p) : strlen(p);
+    size_t used = strlen(scripts_json);
+    snprintf(scripts_json + used, sizeof(scripts_json) - used, "%s\"%.*s\"", used ? ", " : "", (int)l, p);
+    if (!e) break;
+    p = e + 1;
+  }
+  char example[600];
+  snprintf(example, sizeof(example), "%s", json_escape_str(found->example));
+  snprintf(buffer, MAXBUFLEN,
+	   "{\"returnValue\": false, \"errorCode\": \"CONFIRM\", \"stage\": \"confirm\", "
+	   "\"package\": \"%s\", \"scripts\": [%s], \"outsideFiles\": %s, \"linksOut\": %s, "
+	   "\"trailingData\": %s, \"insecureDownload\": %s, \"example\": \"%s\", "
+	   "\"errorText\": \"This package needs your confirmation before it is installed\"}",
+	   package, scripts_json,
+	   (found->warnings & IPK_WARN_OUTSIDE) ? "true" : "false",
+	   (found->warnings & IPK_WARN_LINK) ? "true" : "false",
+	   (found->warnings & IPK_WARN_TRAILING) ? "true" : "false",
+	   insecure ? "true" : "false",
+	   example);
+  if (!LSMessageRespond(message, buffer, &lserror)) goto error;
+  return 0;
+ error:
+  LSErrorPrint(&lserror, stderr);
+  LSErrorFree(&lserror);
+  return -1;
 }
 
 //
 // Check the staged package at pathname, then install it.  Returns as
 // do_install_package() does.
 //
-static bool install_staged(LSMessage *message, const char *pathname, const char *pkg, bool useSvc) {
+static bool install_staged(LSMessage *message, const char *pathname, const char *pkg, bool useSvc,
+			   bool insecure) {
   LSError lserror;
   LSErrorInit(&lserror);
 
@@ -2117,25 +2293,16 @@ static bool install_staged(LSMessage *message, const char *pathname, const char 
 
   /* Check the package and extract its id */
 
-  // This service installs as root.  Refuse, before anything is unpacked, a
-  // package with maintainer scripts or with files outside its own
-  // application, package and service directories (ipk_check.h).
   char package[MAXNAMLEN];
-  char check_error[512];
-  ipk_result checked = ipk_check(pathname, package, sizeof(package), check_error, sizeof(check_error));
-  if (checked == IPK_OK) {
-    snprintf(buffer, MAXBUFLEN, "{\"stdOut\": [\"%s\"], \"returnValue\": true, \"stage\": \"identify\"}",
-	     json_escape_str(package));
-    if (!LSMessageRespond(message, buffer, &lserror)) goto error;
-  }
-  else {
-    fprintf(stderr, "Refusing %s: %s\n", pathname, check_error);
-    snprintf(buffer, MAXBUFLEN,
-	     "{\"returnValue\": false, \"errorCode\": -1, \"errorText\": \"%s\", \"stage\": \"failed\"}",
-	     json_escape_str(check_error));
-    if (!LSMessageRespond(message, buffer, &lserror)) goto error;
-    return true;
-  }
+  ipk_findings found;
+  int checked = check_staged(message, pathname, package, sizeof(package), &found, insecure);
+  if (checked < 0) goto error;
+  if (checked == 0) return true;
+  bool has_scripts = found.scripts[0] != '\0';
+
+  snprintf(buffer, MAXBUFLEN, "{\"stdOut\": [\"%s\"], \"returnValue\": true, \"stage\": \"identify\"}",
+	   json_escape_str(package));
+  if (!LSMessageRespond(message, buffer, &lserror)) goto error;
 
   /* Install the package */
   bool installOk;
@@ -2146,7 +2313,7 @@ static bool install_staged(LSMessage *message, const char *pathname, const char 
     installOk = appinstaller_install(message, pkg, pathname);
   }
   else {
-    snprintf(command, MAXLINLEN, "/usr/bin/opkg -o /media/cryptofs/apps -force-overwrite install %s 2>&1", pathname);
+    snprintf(command, MAXLINLEN, "/usr/bin/opkg -o /media/cryptofs/apps --force-overwrite install %s 2>&1", pathname);
     installOk = run_command(command, message, passthrough);
   }
   if (installOk) {
@@ -2161,9 +2328,19 @@ static bool install_staged(LSMessage *message, const char *pathname, const char 
     return true;
   }
 
-  // ipk_check() refused any package with maintainer scripts, so there is no
-  // postinst to run and no prerm to keep: nothing from the package runs as
-  // root, and / is not remounted read-write.
+  /* Run the postinst the user confirmed */
+
+  // opkg -o does not run maintainer scripts; they were listed in the
+  // "confirm" reply and the user accepted them.  The prerm stays in opkg's
+  // info directory, where do_remove() finds it.
+  if (installed && has_scripts) {
+    char postinst[MAXNAMLEN+128];
+    snprintf(postinst, sizeof(postinst), "/media/cryptofs/apps/var/lib/opkg/info/%s.postinst", package);
+    struct stat info;
+    if (!stat(postinst, &info) && S_ISREG(info.st_mode)) {
+      installed = run_package_script(message, postinst, "postinst");
+    }
+  }
 
   /* Revert any failed installation */
 
@@ -2224,15 +2401,18 @@ bool do_remove(LSMessage *message, const char *package, bool replace, bool *remo
 
   struct stat info;
 
-  // A package installed before maintainer scripts were refused may still
-  // have a prerm.  It is not run: package-supplied shell does not run as root
-  // here, and / is not remounted read-write for it.
+  // A package's prerm was confirmed by the user when the package was
+  // installed (or it came in before scripts were refused); run it as opkg
+  // would.  A failing prerm stops the remove, as it always did.
   // Room for the longest script path around a MAXNAMLEN sized package name.
   char prerm[MAXNAMLEN+128];
   snprintf(prerm, sizeof(prerm), "/media/cryptofs/apps/var/lib/opkg/info/%s.prerm", package);
 
-  if (!stat(prerm, &info)) {
-    fprintf(stderr, "Not running the prerm script of %s\n", package);
+  if (!stat(prerm, &info) && S_ISREG(info.st_mode)) {
+    if (!run_package_script(message, prerm, "prerm")) {
+      *removed = false;
+      return true;
+    }
   }
 
   char appinfo[MAXLINLEN];
@@ -2559,11 +2739,8 @@ void *opkg_replace_thread(void *arg) {
     goto end;
   }
 
-  bool removed = false;
-  if (!do_remove(message, json_object_get_string(pkg), true, &removed)) goto end;
-  if (removed) {
-    if (!do_install(message, json_object_get_string(filename), json_object_get_string(pkg), json_object_get_string(url), false)) goto end;
-  }
+  do_replace(message, json_object_get_string(filename), json_object_get_string(pkg),
+	     json_object_get_string(url), false);
 
  end:
   LSMessageUnref(message);
@@ -2639,11 +2816,8 @@ void *appinstaller_replace_thread(void *arg) {
     goto end;
   }
 
-  bool removed = false;
-  if (!do_remove(message, json_object_get_string(pkg), true, &removed)) goto end;
-  if (removed) {
-    if (!do_install(message, json_object_get_string(filename), json_object_get_string(pkg), json_object_get_string(url), true)) goto end;
-  }
+  do_replace(message, json_object_get_string(filename), json_object_get_string(pkg),
+	     json_object_get_string(url), true);
 
  end:
   LSMessageUnref(message);

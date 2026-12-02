@@ -36,6 +36,9 @@
 //    links that cannot leave the package's own directory (relative, without
 //    "..") or that point into /usr/palm/frameworks/; nothing may be unpacked
 //    below a symbolic link the archive itself made.
+// The ar members may come in any order (palm-package writes data before
+// control); GNU long names are resolved, and Palm's signature and
+// pm*.script members, which nothing reads, are skipped.
 // Hard links, device nodes, fifos, setuid or setgid files, absolute names,
 // ".." and anything after the end of an archive are refused.  Every name an
 // unpacker could use for an entry (the header's own, a GNU long name, a pax
@@ -56,8 +59,36 @@ typedef enum {
 
 // Check the package at path.  On IPK_OK, package holds its "Package:" name.
 // On any other result, err holds a reason fit to show to the user.
+// Maintainer scripts are refused.
 ipk_result ipk_check(const char *path, char *package, size_t package_len,
 		     char *err, size_t err_len);
+
+// ipk_check() with flags, for packages the user is asked about first.
+//  - IPK_ALLOW_SCRIPTS: preinst, postinst, prerm and postrm (regular files)
+//    are accepted in control.tar; found->scripts lists them, comma-separated.
+//    The caller decides whether to run them: they run as root.
+//  - IPK_ALLOW_OUTSIDE: files and directories elsewhere on the apps
+//    partition, links in the package whose target leaves it, and bytes after
+//    the end of a tar archive (opkg does not unpack them) are accepted and
+//    reported in found->warnings, with the first such entry in found->example.
+// Absolute or ".." names, hard links, devices, fifos, setuid/setgid files,
+// links outside the package's directories and entries below an archive's own
+// link are refused whatever the flags.
+#define IPK_ALLOW_SCRIPTS 1u
+#define IPK_ALLOW_OUTSIDE 2u
+
+#define IPK_WARN_OUTSIDE  1u  // files outside the package's own directories
+#define IPK_WARN_LINK     2u  // links whose target leaves the package
+#define IPK_WARN_TRAILING 4u  // data after the end of a tar archive
+
+typedef struct {
+  char scripts[64];    // "postinst,prerm", "" for none
+  unsigned warnings;   // IPK_WARN_*
+  char example[256];   // first entry behind a warning
+} ipk_findings;
+
+ipk_result ipk_check_flags(const char *path, unsigned flags, char *package, size_t package_len,
+			   ipk_findings *found, char *err, size_t err_len);
 
 // A package name the service accepts: 1 to 127 of [A-Za-z0-9.+_-], not
 // starting with '.', '-' or '+', and without "..".
