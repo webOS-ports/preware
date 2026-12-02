@@ -2034,7 +2034,11 @@ bool do_install(LSMessage *message, const char *filename, const char *pkg, const
 // Where packages are copied before they are checked and installed: on the
 // apps partition, so an app-sized package fits, and readable by root only.
 //
-#define STAGING_DIR "/media/cryptofs/apps/.ipkg-staging"
+//
+// appinstalld (installSvc) takes the first ".ipk" in the path for the file's
+// extension, so the directory name must not contain ".ipk" anywhere: the
+// earlier ".ipkg-staging" made it refuse every package as "invalid ipkUrl".
+#define STAGING_DIR "/media/cryptofs/apps/.preware-staging"
 
 static bool do_install_package(LSMessage *message, const char *filename, const char *pkg, const char *url, bool useSvc) {
   LSError lserror;
