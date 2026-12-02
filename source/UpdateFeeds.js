@@ -177,6 +177,14 @@ enyo.singleton({
             this.log("Added the default feeds, downloading them.");
             this.onlyLoad = false;
         }
+        //The device and Palm profiles only set the auth params for Palm's App
+        //Catalog. On legacy webOS they come through the ipkgservice's
+        //impersonate, which only the original Preware may call: it answers
+        //Preware 2 with "Unauthorised access". Go straight to the machine name.
+        if (preware.Platform.isLegacy) {
+            preware.IPKGService.getMachineName(this.onDeviceType.bind(this));
+            return;
+        }
         preware.DeviceProfile.getDeviceProfile(this.gotDeviceProfile.bind(this), false);
     },
 
