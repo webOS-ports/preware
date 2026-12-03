@@ -177,28 +177,13 @@ enyo.singleton({
             this.log("Added the default feeds, downloading them.");
             this.onlyLoad = false;
         }
-        preware.DeviceProfile.getDeviceProfile(this.gotDeviceProfile.bind(this), false);
-    },
-
-    gotDeviceProfile: function (inSender, inEvent) {
-        if (!inEvent.success || !inEvent.deviceProfile) {
-            preware.IPKGService.getMachineName(this.onDeviceType.bind(this));
-        } else {
-            this.deviceProfile = inEvent.deviceProfile;
-            preware.PalmProfile.getPalmProfile(this.gotPalmProfile.bind(this), false);
-        }
-    },
-    gotPalmProfile: function (inSender, inEvent) {
-        if (!inEvent.success || !inEvent.palmProfile) {
-            preware.IPKGService.getMachineName(this.onDeviceType.bind(this));
-        } else {
-            this.palmProfile = inEvent.palmProfile;
-            preware.IPKGService.setAuthParams(this.authParamsSet.bind(this),
-                    this.deviceProfile.deviceId,
-                    this.palmProfile.token);
-        }
-    },
-    authParamsSet: function (inResponse) {
+        //The device and Palm profiles only set the auth params for Palm's App
+        //Catalog, and they come through the package service's impersonate,
+        //which neither platform lets Preware 2 use: legacy webOS answers
+        //"Unauthorised access" (only the original Preware may call it), LuneOS
+        //refuses com.palm.deviceprofile to it. On LuneOS the call also crashed
+        //org.webosports.service.ipkg once the on-demand deviceprofile service
+        //exited. Go straight to the machine name.
         preware.IPKGService.getMachineName(this.onDeviceType.bind(this));
     },
 

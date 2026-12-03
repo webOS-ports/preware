@@ -58,6 +58,14 @@ if(BUILD_TESTS)
     target_link_libraries(test_run_argv
         ${GLIB2_LDFLAGS} ${LUNASERVICE2_LDFLAGS} ${MJSON_LDFLAGS} ${ZLIB_LDFLAGS} rt pthread)
     add_test(NAME run-argv COMMAND test_run_argv)
+    # Includes luna_methods.c too; needs root for /media/cryptofs (see the file).
+    add_executable(test_remove_replies tests/test_remove_replies.c src/ipk_check.c src/fetch.c src/luna_service.c)
+    target_include_directories(test_remove_replies PRIVATE src)
+    target_compile_options(test_remove_replies PRIVATE -fcommon)
+    target_link_libraries(test_remove_replies
+        ${GLIB2_LDFLAGS} ${LUNASERVICE2_LDFLAGS} ${MJSON_LDFLAGS} ${ZLIB_LDFLAGS} rt pthread)
+    add_test(NAME remove-replies COMMAND test_remove_replies)
+    set_tests_properties(remove-replies PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 webos_build_daemon()
