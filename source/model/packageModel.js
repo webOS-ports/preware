@@ -1029,13 +1029,15 @@ enyo.kind({
         this.doProgressMessage({message: $L("Waiting for your OK")});
         enyo.Signals.send("onPackageConfirmRequired", {
             message: msg,
-            callback: this.confirmAnswered.bind(this, multi, kind)
+            callback: this.confirmAnswered.bind(this, multi, kind, payload.confirmToken)
         });
     },
-    confirmAnswered: function (multi, kind, value) {
+    //token: the confirm reply's confirmToken. The service installs only the
+    //package it was computed from; if a new download differs, it asks again.
+    confirmAnswered: function (multi, kind, token, value) {
         var msg;
         if (value === "ok") {
-            this.confirmed = true;
+            this.confirmed = token || true;
             try {
                 if (kind === "update") {
                     this.doUpdate(true, multi);

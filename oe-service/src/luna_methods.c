@@ -32,6 +32,7 @@
 #include <sys/wait.h>
 #include <errno.h>
 #include <spawn.h>
+#include <sys/statvfs.h>
 
 #include <json.h>
 
@@ -2011,6 +2012,8 @@ static appinstaller_result appinstaller_remove(LSMessage *message, const char *p
 static bool do_install_package(LSMessage *message, const char *filename, const char *pkg, const char *url, bool useSvc);
 static bool install_staged(LSMessage *message, const char *pathname, const char *pkg, bool useSvc,
 			   bool insecure);
+static bool install_checked(LSMessage *message, const char *pathname, const char *pkg, bool useSvc,
+			    const char *package, const ipk_findings *found);
 static int fetch_and_stage(LSMessage *message, const char *filename, const char *url,
 			   char *staged, size_t staged_len, bool *insecure);
 static int check_staged(LSMessage *message, const char *pathname, char *package, size_t package_len,
@@ -2053,8 +2056,9 @@ static void do_replace(LSMessage *message, const char *filename, const char *pkg
     ipk_findings found;
     if (check_staged(message, staged, package, sizeof(package), &found, insecure) > 0) {
       bool removed = false;
+      // Checked (and confirmed) once, above: install what was checked.
       if (do_remove(message, pkg, true, &removed) && removed)
-	install_staged(message, staged, pkg, useSvc, insecure);
+	install_checked(message, staged, pkg, useSvc, package, &found);
     }
     unlink(staged);
   }
@@ -2157,6 +2161,49 @@ static bool do_install_package(LSMessage *message, const char *filename, const c
   return result;
 }
 
+static bool run_script_argv(LSMessage *message, const char *script, const char *stage);
+
+//
+// Write a maintainer script (from the package, or one opkg is about to delete)
+// to a file of its own in STAGING_DIR, which only root can reach, and put its
+// path in path.  False, with the reason logged, if it cannot be written.
+//
+static bool private_script_copy(const char *contents, size_t len, char *path, size_t path_len) {
+  if ((mkdir(STAGING_DIR, 0700) && errno != EEXIST) ||
+      snprintf(path, path_len, "%s/scriptXXXXXX", STAGING_DIR) >= (int)path_len) {
+    fprintf(stderr, "Cannot create a script file in %s\n", STAGING_DIR);
+    return false;
+  }
+  int fd = mkstemp(path);
+  if (fd < 0) {
+    fprintf(stderr, "Cannot create %s: %s\n", path, strerror(errno));
+    return false;
+  }
+  bool ok = true;
+  for (size_t off = 0; off < len; ) {
+    ssize_t put = write(fd, contents + off, len - off);
+    if (put < 0 && errno == EINTR) continue;
+    if (put <= 0) { ok = false; break; }
+    off += (size_t)put;
+  }
+  if (close(fd)) ok = false;
+  if (!ok) {
+    fprintf(stderr, "Cannot write %s\n", path);
+    unlink(path);
+  }
+  return ok;
+}
+
+// Copy the file at src (a script opkg keeps in its info directory) the same way.
+static bool private_script_copy_file(const char *src, char *path, size_t path_len) {
+  gchar *contents = NULL;
+  gsize len = 0;
+  if (!g_file_get_contents(src, &contents, &len, NULL)) return false;
+  bool ok = private_script_copy(contents, len, path, path_len);
+  g_free(contents);
+  return ok;
+}
+
 //
 // Run a package's maintainer script (opkg leaves them to us with -o) as root,
 // without a shell around it, the way opkg would: the offline root set and /
@@ -2166,12 +2213,23 @@ static bool do_install_package(LSMessage *message, const char *filename, const c
 // Replies with stage.
 //
 static bool run_package_script(LSMessage *message, const char *script, const char *stage) {
+  // Put / back the way it was afterwards: read-only, if it was.
+  struct statvfs root;
+  bool was_readonly = !statvfs("/", &root) && (root.f_flag & ST_RDONLY);
+  if (was_readonly && system("/bin/mount -o remount,rw /") != 0) {
+    fprintf(stderr, "Unable to remount / read-write\n");
+    was_readonly = false;  // nothing to undo
+  }
+  bool ran = run_script_argv(message, script, stage);
+  if (was_readonly && system("/bin/mount -o remount,ro /") != 0) {
+    fprintf(stderr, "Unable to remount / read-only again\n");
+  }
+  return ran;
+}
+
+static bool run_script_argv(LSMessage *message, const char *script, const char *stage) {
   LSError lserror;
   LSErrorInit(&lserror);
-
-  if (system("/bin/mount -o remount,rw /") != 0) {
-    fprintf(stderr, "Unable to remount / read-write\n");
-  }
 
   char *const argv[] = { "/usr/bin/env", "IPKG_OFFLINE_ROOT=/media/cryptofs/apps",
 			 "OPKG_OFFLINE_ROOT=/media/cryptofs/apps", "/bin/sh", (char *)script, NULL };
@@ -2201,13 +2259,48 @@ static bool run_package_script(LSMessage *message, const char *script, const cha
 // its own directories: {"confirmed": true} in the install request, sent by
 // Preware once the user has accepted what the "confirm" stage listed.
 //
-static bool request_confirmed(LSMessage *message) {
+// Any client allowed the ipkg-service.operation group can send this, and so
+// install a package that runs scripts as root without a dialog: the group is
+// what guards it, as it guards every install.  Before, no caller could have
+// such a package installed at all.
+//
+// The OK holds only for the package the user was shown: the "confirm" reply
+// carries the sha256 of the staged file as confirmToken, and the request must
+// send it back.  A package downloaded again for the confirmed request that
+// differs (changed on the way, or on the server) gets a new "confirm" reply
+// with its own findings instead of being installed.
+//
+static bool request_confirmed(LSMessage *message, const char *token) {
   json_object *object = json_tokener_parse(LSMessageGetPayload(message));
   if (!object) return false;
   json_object *c = json_object_object_get(object, "confirmed");
-  bool yes = c && json_object_is_type(c, json_type_boolean) && json_object_get_boolean(c);
+  json_object *t = json_object_object_get(object, "confirmToken");
+  bool yes = c && json_object_is_type(c, json_type_boolean) && json_object_get_boolean(c) &&
+    t && json_object_is_type(t, json_type_string) && !strcmp(json_object_get_string(t), token);
   json_object_put(object);
   return yes;
+}
+
+// The sha256 of the file at path, in hex, in token; false if it cannot be read.
+static bool staged_token(const char *path, char *token, size_t token_len) {
+  token[0] = '\0';
+  GChecksum *sum = g_checksum_new(G_CHECKSUM_SHA256);
+  if (!sum) return false;
+  FILE *f = fopen(path, "rb");
+  bool ok = f != NULL;
+  if (ok) {
+    unsigned char chunk[65536];
+    size_t got;
+    do {
+      got = fread(chunk, 1, sizeof(chunk), f);
+      g_checksum_update(sum, chunk, got);
+    } while (got == sizeof(chunk));
+    ok = !ferror(f);
+    fclose(f);
+  }
+  if (ok) g_strlcpy(token, g_checksum_get_string(sum), token_len);
+  g_checksum_free(sum);
+  return ok && token[0];
 }
 
 //
@@ -2241,7 +2334,16 @@ static int check_staged(LSMessage *message, const char *pathname, char *package,
 
   bool has_scripts = found->scripts[0] != '\0';
   if (!has_scripts && !found->warnings && !insecure) return 1;
-  if (request_confirmed(message)) {
+  char token[65];
+  if (!staged_token(pathname, token, sizeof(token))) {
+    fprintf(stderr, "Cannot read %s to confirm it\n", pathname);
+    if (!LSMessageRespond(message,
+			  "{\"returnValue\": false, \"errorCode\": -1, "
+			  "\"errorText\": \"Cannot read the downloaded package\", \"stage\": \"failed\"}",
+			  &lserror)) goto error;
+    return 0;
+  }
+  if (request_confirmed(message, token)) {
     fprintf(stderr, "Installing %s as confirmed: scripts [%s], warnings %u, plain http %d\n",
 	    package, found->scripts, found->warnings, insecure);
     return 1;
@@ -2263,13 +2365,14 @@ static int check_staged(LSMessage *message, const char *pathname, char *package,
 	   "{\"returnValue\": false, \"errorCode\": \"CONFIRM\", \"stage\": \"confirm\", "
 	   "\"package\": \"%s\", \"scripts\": [%s], \"outsideFiles\": %s, \"linksOut\": %s, "
 	   "\"trailingData\": %s, \"insecureDownload\": %s, \"example\": \"%s\", "
+	   "\"confirmToken\": \"%s\", "
 	   "\"errorText\": \"This package needs your confirmation before it is installed\"}",
 	   package, scripts_json,
 	   (found->warnings & IPK_WARN_OUTSIDE) ? "true" : "false",
 	   (found->warnings & IPK_WARN_LINK) ? "true" : "false",
 	   (found->warnings & IPK_WARN_TRAILING) ? "true" : "false",
 	   insecure ? "true" : "false",
-	   example);
+	   example, token);
   if (!LSMessageRespond(message, buffer, &lserror)) goto error;
   return 0;
  error:
@@ -2287,21 +2390,72 @@ static bool install_staged(LSMessage *message, const char *pathname, const char 
   LSError lserror;
   LSErrorInit(&lserror);
 
-  char command[MAXLINLEN];
-
-  bool installed = false;
-
   /* Check the package and extract its id */
 
   char package[MAXNAMLEN];
   ipk_findings found;
   int checked = check_staged(message, pathname, package, sizeof(package), &found, insecure);
-  if (checked < 0) goto error;
+  if (checked < 0) {
+    LSErrorFree(&lserror);
+    return false;
+  }
   if (checked == 0) return true;
-  bool has_scripts = found.scripts[0] != '\0';
+  return install_checked(message, pathname, pkg, useSvc, package, &found);
+}
+
+// Whether the comma separated list of script names has name.
+static bool has_script(const char *scripts, const char *name) {
+  size_t n = strlen(name);
+  for (const char *p = scripts; (p = strstr(p, name)); p += n)
+    if ((p == scripts || p[-1] == ',') && (p[n] == ',' || p[n] == '\0')) return true;
+  return false;
+}
+
+//
+// Install the staged package at pathname that check_staged() passed, as
+// package, with what it found.  Returns as do_install_package() does.
+//
+static bool install_checked(LSMessage *message, const char *pathname, const char *pkg, bool useSvc,
+			    const char *package, const ipk_findings *found) {
+  LSError lserror;
+  LSErrorInit(&lserror);
+
+  char command[MAXLINLEN];
+
+  bool installed = false;
+  bool has_scripts = found->scripts[0] != '\0';
+
+  /* Run the preinst the user confirmed */
+
+  // opkg -o does not run it, and nothing is installed yet: a failing preinst
+  // stops the install here, as it would with opkg.  It comes from the staged
+  // copy that was checked, through a file only root can reach.
+  if (has_script(found->scripts, "preinst")) {
+    char *contents = NULL;
+    size_t len = 0;
+    char err[256], script[MAXNAMLEN];
+    bool ran = false;
+    if (ipk_read_control_file(pathname, "preinst", &contents, &len, err, sizeof(err)) == IPK_OK &&
+	contents && private_script_copy(contents, len, script, sizeof(script))) {
+      ran = run_package_script(message, script, "preinst");
+      unlink(script);
+    }
+    else {
+      fprintf(stderr, "Cannot extract the preinst of %s: %s\n", package, contents ? "write failed" : err);
+      if (!LSMessageRespond(message,
+			    "{\"returnValue\": false, \"errorCode\": -1, "
+			    "\"errorText\": \"Cannot extract the package's preinst\", \"stage\": \"preinst\"}",
+			    &lserror)) goto error;
+    }
+    free(contents);
+    if (!ran) {
+      if (!LSMessageRespond(message, "{\"returnValue\": false, \"stage\": \"failed\"}", &lserror)) goto error;
+      return true;
+    }
+  }
 
   snprintf(buffer, MAXBUFLEN, "{\"stdOut\": [\"%s\"], \"returnValue\": true, \"stage\": \"identify\"}",
-	   json_escape_str(package));
+	   json_escape_str((char *)package));  // only read
   if (!LSMessageRespond(message, buffer, &lserror)) goto error;
 
   /* Install the package */
@@ -2401,6 +2555,8 @@ bool do_remove(LSMessage *message, const char *package, bool replace, bool *remo
 
   struct stat info;
 
+  char postrm_copy[MAXNAMLEN] = "";  // see the postrm below
+
   // A package's prerm was confirmed by the user when the package was
   // installed (or it came in before scripts were refused); run it as opkg
   // would.  A failing prerm stops the remove, as it always did.  Its
@@ -2416,6 +2572,17 @@ bool do_remove(LSMessage *message, const char *package, bool replace, bool *remo
       if (!LSMessageRespond(message, "{\"returnValue\": false, \"stage\": \"failed\"}", &lserror)) goto error;
       return true;
     }
+  }
+
+  // The postrm runs once the package is gone, but opkg deletes it with the
+  // rest of the package's info files: keep a copy where only root can reach
+  // it.  Without the copy the remove goes on, as before, and says so.
+  char postrm[MAXNAMLEN+128];
+  snprintf(postrm, sizeof(postrm), "/media/cryptofs/apps/var/lib/opkg/info/%s.postrm", package);
+  if (!stat(postrm, &info) && S_ISREG(info.st_mode) &&
+      !private_script_copy_file(postrm, postrm_copy, sizeof(postrm_copy))) {
+    fprintf(stderr, "Cannot keep the postrm of %s: it will not run\n", package);
+    postrm_copy[0] = '\0';
   }
 
   char appinfo[MAXLINLEN];
@@ -2441,6 +2608,7 @@ bool do_remove(LSMessage *message, const char *package, bool replace, bool *remo
       *removed = false;
       snprintf(command, MAXLINLEN, "appinstalld remove %s", package);
       if (!report_command_failure(message, command, run_command_buffer+11, "\"stage\": \"failed\"")) goto end;
+      if (postrm_copy[0]) unlink(postrm_copy);
       return true;
     }
   }
@@ -2461,6 +2629,7 @@ bool do_remove(LSMessage *message, const char *package, bool replace, bool *remo
       if (!report_command_failure(message, command, run_command_buffer+11, "\"stage\": \"failed\"")) goto end;
       // %%% Should check for whether the application directory has been removed, or run opkg list_installed %%%
       // Assume that it hasn't been removed properly (don't change *removed)
+      if (postrm_copy[0]) unlink(postrm_copy);
       return true;
     }
   }
@@ -2478,6 +2647,14 @@ bool do_remove(LSMessage *message, const char *package, bool replace, bool *remo
     if (!report_command_failure(message, command, run_command_buffer+11, "\"stage\": \"delete\"")) goto end;
   }
 
+  // The package is gone whatever its postrm does: a failure is reported as
+  // that step (shown in the log), and the remove still ends as done.
+  if (postrm_copy[0]) {
+    run_package_script(message, postrm_copy, "postrm");
+    unlink(postrm_copy);
+    postrm_copy[0] = '\0';
+  }
+
   if (replace) {
     if (!LSMessageRespond(message, "{\"returnValue\": true, \"stage\": \"removed\"}", &lserror)) goto error;
   }
@@ -2490,6 +2667,7 @@ bool do_remove(LSMessage *message, const char *package, bool replace, bool *remo
   LSErrorPrint(&lserror, stderr);
   LSErrorFree(&lserror);
  end:
+  if (postrm_copy[0]) unlink(postrm_copy);
   return false;
 }
 

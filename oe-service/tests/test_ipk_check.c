@@ -794,6 +794,48 @@ static void test_legacy_cases(void) {
   free(deb.p); free(ct.p); free(c.p); free(dt.p); free(d.p); free(pem.p); free(script.p);
 }
 
+// ipk_read_control_file: the script comes only from a package that passes.
+static void test_read_control_file(void) {
+  char err[512];
+  char *contents;
+  size_t len;
+  ipk_result r;
+
+  buf ct = control_tar("com.example.app", "./preinst");
+  buf dt = data_tar_ok("com.example.app");
+  tar_end(&dt);
+  char *path = write_ipk(&ct, &dt, 1, 1, NULL, NULL, 1);
+  r = ipk_read_control_file(path, "preinst", &contents, &len, err, sizeof(err));
+  check("preinst read", r == IPK_OK && contents && len == 19 && !memcmp(contents, "#!/bin/sh\nrm -rf /\n", 19));
+  free(contents);
+  r = ipk_read_control_file(path, "postrm", &contents, &len, err, sizeof(err));
+  check("missing postrm: OK and NULL", r == IPK_OK && !contents && len == 0);
+  unlink(path); free(path);
+
+  // The same script in a package that is refused is not handed out.
+  buf dt2 = data_tar_ok("com.example.app");
+  tar_file(&dt2, "./usr/palm/applications/com.example.app/../../../../etc/x", "x");
+  tar_end(&dt2);
+  path = write_ipk(&ct, &dt2, 1, 1, NULL, NULL, 1);
+  r = ipk_read_control_file(path, "preinst", &contents, &len, err, sizeof(err));
+  check("refused package: no script", r != IPK_OK && !contents && len == 0);
+  unlink(path); free(path);
+
+  // Two copies of the asked-for file are refused, as two control files are.
+  buf ct2 = {0};
+  tar_dir(&ct2, "./");
+  tar_file(&ct2, "./control", "Package: com.example.app\nVersion: 1\n");
+  tar_file(&ct2, "./preinst", "#!/bin/sh\nexit 0\n");
+  tar_file(&ct2, "preinst", "#!/bin/sh\nevil\n");
+  tar_end(&ct2);
+  path = write_ipk(&ct2, &dt, 1, 1, NULL, NULL, 1);
+  r = ipk_read_control_file(path, "preinst", &contents, &len, err, sizeof(err));
+  check("two preinsts refused", r == IPK_ERR_FORMAT && !contents);
+  unlink(path); free(path);
+
+  free(ct.p); free(ct2.p); free(dt.p); free(dt2.p);
+}
+
 int main(int argc, char **argv) {
   if (argc > 1) {
     for (int i = 1; i + 1 < argc; i += 2) {
@@ -813,6 +855,7 @@ int main(int argc, char **argv) {
     test_container_cases();
     test_legacy_cases();
     test_stage();
+    test_read_control_file();
   }
   printf("== %d cases, %d failed ==\n", cases, failures);
   return failures ? 1 : 0;
