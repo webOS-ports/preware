@@ -48,7 +48,8 @@ enyo.kind({
                 		{tag: "div", classes: "webosstyle-groupbox", components: [
                         	{tag: "div", classes: "webosstyle-groupbox-header", content: $L("Homepage")},
                 			{tag: "div", classes: "webosstyle-groupbox-body-single", style: "width: 100%", components:[
-               					{name: "PackageHomepage", allowHtml: true, ontap: "homepageTap"},
+               					//a URL from the feed: shown as text, not HTML
+               					{name: "PackageHomepage", ontap: "homepageTap"},
                 			]},
                 		]},
                 		{tag: "div", classes: "webosstyle-groupbox", components: [
@@ -373,15 +374,15 @@ enyo.kind({
 		this.$.PackageTitle.setContent(this.currentPackage.title);
         this.$.PackageIcon.setSrc(this.currentPackage.icon || "");
         this.$.PackageIcon.setShowing(!!this.currentPackage.icon && this.currentPackage.icon !== this.failedIcon);
-        this.$.PackageDescription.setContent(this.currentPackage.description);
-        this.$.PackageHomepage.setContent(this.currentPackage.homepage);
+        this.setField("PackageDescription", this.currentPackage.description);
+        this.setField("PackageHomepage", this.currentPackage.homepage);
         
         //a package can come without any maintainer (false)
-        this.$.PackageMaintainer.setContent((this.currentPackage.maintainer || []).map(function (currentValue) {
+        this.setField("PackageMaintainer", (this.currentPackage.maintainer || []).map(function (currentValue) {
         	return currentValue.url ? currentValue.name + ' (' + currentValue.url + ')': currentValue.name;
         }).join('<br><br>'));
         
-        this.$.PackageVersion.setContent(this.currentPackage.version ? this.currentPackage.version : this.currentPackage.Version);
+        this.setField("PackageVersion", this.currentPackage.version ? this.currentPackage.version : this.currentPackage.Version);
         
         var updateDate = $L("Unknown");
         if (this.currentPackage.date)
@@ -426,15 +427,24 @@ enyo.kind({
         }
         
         
-        this.$.PackageID.setContent(this.currentPackage.pkg);
-        this.$.PackageLicense.setContent(this.currentPackage.license);
-        this.$.PackageType.setContent(this.currentPackage.type);
-        this.$.PackageCategory.setContent(this.currentPackage.category);
-        this.$.PackageFeed.setContent(this.currentPackage.feedString);
+        this.setField("PackageID", this.currentPackage.pkg);
+        this.setField("PackageLicense", this.currentPackage.license);
+        this.setField("PackageType", this.currentPackage.type);
+        this.setField("PackageCategory", this.currentPackage.category);
+        this.setField("PackageFeed", this.currentPackage.feedString);
 
 		this.buttonManger();
     },
     
+    //Shows value in the field, or hides the field's box when the package has
+    //none: feeds leave out Homepage, License and others, which showed as
+    //"undefined".
+    setField: function (name, value) {
+        var has = value !== undefined && value !== null && value !== false && value !== "";
+        this.$[name].setContent(has ? String(value) : "");
+        this.$[name].parent.parent.setShowing(has);
+    },
+
     buttonManger: function() {
     	if ( this.currentPackage.isInstalled === true){
     		this.$.InstallButton.hide();

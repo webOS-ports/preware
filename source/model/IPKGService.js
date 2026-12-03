@@ -196,16 +196,21 @@ enyo.singleton({
         };
         return this.doServiceCall(callback, "getStatusFile", params);
     },
-    install: function (callback, pkg, filename, url) {
+    //confirmed: the user accepted what the service's "confirm" stage listed
+    //(maintainer scripts that run as root, files outside the app's folder).
+    install: function (callback, pkg, filename, url, confirmed) {
         var params = {
             subscribe: true,
             filename: filename,
             pkg: pkg, 
             url: url
         };
+        if (confirmed) {
+            params.confirmed = true;
+        }
         return this.doServiceCall(callback, preware.PrefCookie.get().avoidBugs ? "installSvc" : "installCli", params);
     },
-    replace: function (callback, pkg, filename, url) {
+    replace: function (callback, pkg, filename, url, confirmed) {
         var params = {
             pkg: pkg,
             "package": pkg, //name used by the legacy org.webosinternals.ipkgservice
@@ -213,6 +218,9 @@ enyo.singleton({
             filename: filename,
             url: url
         };
+        if (confirmed) {
+            params.confirmed = true;
+        }
         return this.doServiceCall(callback, preware.PrefCookie.get().avoidBugs ? "replaceSvc" : "replaceCli", params);
     },
     remove: function (callback, pkg) {

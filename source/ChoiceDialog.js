@@ -32,7 +32,8 @@ enyo.kind({
 	components: [
 		{name: "dialogTitle", style: "font-weight: bold"},
 		{tag: "hr"},
-		{name: "dialogBody", allowHtml: true},
+		// Scrolls when long, so the buttons stay on short screens (720x720 Q25).
+		{name: "dialogBody", allowHtml: true, style: "max-height: 55vh; overflow-y: auto"},
 		{components: [
 			{name: "okButton", kind: "onyx.Button", style: "margin-top: 10px; margin-right: 5%; width: 45%", ontap: "chooseYes"},
 			{name: "cancelButton", kind: "onyx.Button", style: "margin-top: 10px; margin-left: 5%; width: 45%", ontap: "chooseNo"}

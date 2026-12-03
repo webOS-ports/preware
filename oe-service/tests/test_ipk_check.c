@@ -533,6 +533,267 @@ static void test_stage(void) {
   rmdir(dir);
 }
 
+
+// ----------------------------------------------------------------------------
+// Packages built by palm-package and other legacy tools, and the findings that
+// ipk_check_flags() reports instead of refusing.
+// ----------------------------------------------------------------------------
+
+// One ar member: header name as written (GNU "/0", BSD "#1/20", plain), an
+// optional BSD name put before the data, and the data.
+typedef struct { const char *hdr_name; const char *bsd_name; const buf *data; } ar_spec;
+
+static char *write_ar(const ar_spec *m, size_t n) {
+  static int seq;
+  buf ar = {0};
+  put(&ar, "!<arch>\n", 8);
+  for (size_t i = 0; i < n; i++) {
+    size_t blen = m[i].bsd_name ? strlen(m[i].bsd_name) : 0;
+    size_t len = blen + m[i].data->len;
+    char h[61];
+    snprintf(h, sizeof(h), "%-16s%-12s%-6s%-6s%-8s%-10lu`\n", m[i].hdr_name, "0", "0", "0", "100644",
+	     (unsigned long)len);
+    put(&ar, h, 60);
+    if (blen) put(&ar, m[i].bsd_name, blen);
+    put(&ar, m[i].data->p, m[i].data->len);
+    if (len & 1) put(&ar, "\n", 1);
+  }
+  char *path = malloc(512);
+  if (!path) abort();
+  snprintf(path, 512, "%s/ipk-legacy-%d-%d.ipk", getenv("TEST_TMPDIR") ? getenv("TEST_TMPDIR") : ".",
+	   (int)getpid(), seq++);
+  FILE *f = xfopen(path, "wb");
+  if (fwrite(ar.p, 1, ar.len, f) != ar.len) abort();
+  fclose(f);
+  free(ar.p);
+  return path;
+}
+
+static void expect_flags(const char *what, const char *path, unsigned flags, ipk_result want,
+			 const char *want_scripts, unsigned want_warnings) {
+  char pkg[128], err[512];
+  ipk_findings fd;
+  ipk_result got = ipk_check_flags(path, flags, pkg, sizeof(pkg), &fd, err, sizeof(err));
+  cases++;
+  int ok = got == want;
+  if (ok && got == IPK_OK) {
+    if (want_scripts && strcmp(fd.scripts, want_scripts)) ok = 0;
+    if (fd.warnings != want_warnings) ok = 0;
+  }
+  if (!ok) failures++;
+  printf("[ %s ] %s: got %d want %d (scripts \"%s\", warnings %u)%s%s\n", ok ? " OK " : "FAIL", what,
+	 got, want, got == IPK_OK ? fd.scripts : "", got == IPK_OK ? fd.warnings : 0, *err ? " - " : "", err);
+}
+
+#define ALL_FLAGS (IPK_ALLOW_SCRIPTS | IPK_ALLOW_OUTSIDE)
+
+static void test_legacy_cases(void) {
+  buf deb = {0};
+  put(&deb, "2.0\n", 4);
+  buf ct = control_tar("com.example.app", NULL), c = {0};
+  gzip_buf(&ct, &c);
+  buf dt = data_tar_ok("com.example.app"), d = {0};
+  tar_end(&dt);
+  gzip_buf(&dt, &d);
+  buf pem = {0};
+  put(&pem, "-----BEGIN CERTIFICATE-----\n", 28);
+  buf script = {0};
+  put(&script, "#!/bin/sh\nexit 0\n", 17);
+  char *path;
+
+  // palm-package: data before control.
+  {
+    ar_spec m[] = { {"debian-binary", NULL, &deb}, {"data.tar.gz", NULL, &d}, {"control.tar.gz", NULL, &c} };
+    path = write_ar(m, 3);
+    expect("data before control", path, IPK_OK, "com.example.app");
+    unlink(path); free(path);
+  }
+  // GNU-style names with a trailing slash.
+  {
+    ar_spec m[] = { {"debian-binary/", NULL, &deb}, {"control.tar.gz/", NULL, &c}, {"data.tar.gz/", NULL, &d} };
+    path = write_ar(m, 3);
+    expect("GNU names with slash", path, IPK_OK, "com.example.app");
+    unlink(path); free(path);
+  }
+  // Palm's signature and pm*.script members, under BSD long names.
+  {
+    ar_spec m[] = { {"debian-binary", NULL, &deb}, {"data.tar.gz", NULL, &d}, {"control.tar.gz", NULL, &c},
+		    {"cert.pem", NULL, &pem}, {"pubkey.pem", NULL, &pem}, {"signature.sha1", NULL, &pem},
+		    {"#1/20", "pmPostInstall.script", &script}, {"#1/18", "pmPreRemove.script", &script} };
+    path = write_ar(m, 8);
+    expect("palm signature and BSD pm scripts skipped", path, IPK_OK, "com.example.app");
+    unlink(path); free(path);
+  }
+  // A BSD long name must not hide a second data member.
+  {
+    ar_spec m[] = { {"debian-binary", NULL, &deb}, {"control.tar.gz", NULL, &c}, {"data.tar.gz", NULL, &d},
+		    {"#1/11", "data.tar.gz", &d} };
+    path = write_ar(m, 4);
+    expect("BSD long name hiding data.tar.gz", path, IPK_ERR_FORMAT, NULL);
+    unlink(path); free(path);
+  }
+  // Nor a GNU long name.
+  {
+    buf table = {0};
+    put(&table, "data.tar.gz/\n", 13);
+    ar_spec m[] = { {"debian-binary", NULL, &deb}, {"//", NULL, &table}, {"control.tar.gz", NULL, &c},
+		    {"data.tar.gz", NULL, &d}, {"/0", NULL, &d} };
+    path = write_ar(m, 5);
+    expect("GNU long name hiding data.tar.gz", path, IPK_ERR_FORMAT, NULL);
+    unlink(path); free(path);
+    free(table.p);
+  }
+  // A GNU long name for an inert member is fine; one past the table is not.
+  {
+    buf table = {0};
+    put(&table, "pmPostInstall.script/\n", 22);
+    ar_spec m[] = { {"debian-binary", NULL, &deb}, {"//", NULL, &table}, {"control.tar.gz", NULL, &c},
+		    {"data.tar.gz", NULL, &d}, {"/0", NULL, &script} };
+    path = write_ar(m, 5);
+    expect("GNU long name for pmPostInstall.script", path, IPK_OK, "com.example.app");
+    unlink(path); free(path);
+    ar_spec bad[] = { {"debian-binary", NULL, &deb}, {"//", NULL, &table}, {"control.tar.gz", NULL, &c},
+		      {"data.tar.gz", NULL, &d}, {"/99", NULL, &script} };
+    path = write_ar(bad, 5);
+    expect("GNU long name past the table", path, IPK_ERR_FORMAT, NULL);
+    unlink(path); free(path);
+    free(table.p);
+  }
+  // Any other member is still refused.
+  {
+    ar_spec m[] = { {"debian-binary", NULL, &deb}, {"control.tar.gz", NULL, &c}, {"data.tar.gz", NULL, &d},
+		    {"evil.sh", NULL, &script} };
+    path = write_ar(m, 4);
+    expect("unknown ar member", path, IPK_ERR_FORMAT, NULL);
+    unlink(path); free(path);
+  }
+  // Duplicate control.
+  {
+    ar_spec m[] = { {"debian-binary", NULL, &deb}, {"control.tar.gz", NULL, &c}, {"control.tar.gz", NULL, &c},
+		    {"data.tar.gz", NULL, &d} };
+    path = write_ar(m, 4);
+    expect("duplicate control", path, IPK_ERR_FORMAT, NULL);
+    unlink(path); free(path);
+  }
+
+  // Maintainer scripts: refused by ipk_check(), reported with IPK_ALLOW_SCRIPTS.
+  {
+    buf cs = {0}, csz = {0};
+    char control[] = "Package: com.example.app\nVersion: 1\nArchitecture: all\nMaintainer: T\nDescription: t\n";
+    tar_dir(&cs, "./");
+    tar_file(&cs, "./control", control);
+    tar_file(&cs, "./postinst", "#!/bin/sh\n");
+    tar_file(&cs, "./prerm", "#!/bin/sh\n");
+    tar_end(&cs);
+    gzip_buf(&cs, &csz);
+    ar_spec m[] = { {"debian-binary", NULL, &deb}, {"data.tar.gz", NULL, &d}, {"control.tar.gz", NULL, &csz} };
+    path = write_ar(m, 3);
+    expect("scripts without flag", path, IPK_ERR_SCRIPT, NULL);
+    expect_flags("scripts only outside-flag", path, IPK_ALLOW_OUTSIDE, IPK_ERR_SCRIPT, NULL, 0);
+    expect_flags("scripts reported", path, IPK_ALLOW_SCRIPTS, IPK_OK, "postinst,prerm", 0);
+    unlink(path); free(path);
+    free(cs.p); free(csz.p);
+
+    // A script that is not a regular file, or another control file, stays refused.
+    buf cl = {0}, clz = {0};
+    tar_dir(&cl, "./");
+    tar_file(&cl, "./control", control);
+    tar_entry_raw(&cl, FMT_GNU, "./postinst", '2', "/bin/sh", 0777, NULL, 0, NULL, 0);
+    tar_end(&cl);
+    gzip_buf(&cl, &clz);
+    ar_spec ml[] = { {"debian-binary", NULL, &deb}, {"control.tar.gz", NULL, &clz}, {"data.tar.gz", NULL, &d} };
+    path = write_ar(ml, 3);
+    expect_flags("postinst as a link", path, ALL_FLAGS, IPK_ERR_SCRIPT, NULL, 0);
+    unlink(path); free(path);
+    free(cl.p); free(clz.p);
+
+    buf co = {0}, coz = {0};
+    tar_dir(&co, "./");
+    tar_file(&co, "./control", control);
+    tar_file(&co, "./config", "#!/bin/sh\n");
+    tar_end(&co);
+    gzip_buf(&co, &coz);
+    ar_spec mo[] = { {"debian-binary", NULL, &deb}, {"control.tar.gz", NULL, &coz}, {"data.tar.gz", NULL, &d} };
+    path = write_ar(mo, 3);
+    expect_flags("other control file", path, ALL_FLAGS, IPK_ERR_SCRIPT, NULL, 0);
+    unlink(path); free(path);
+    free(co.p); free(coz.p);
+  }
+
+  // Data entries that become warnings with IPK_ALLOW_OUTSIDE, and those that do not.
+  struct { const char *what; const char *name; char type; const char *link; unsigned long mode;
+	   ipk_result plain; ipk_result flagged; unsigned warn; } dc[] = {
+    { "file in /etc",             "./etc/event.d/x", '0', NULL, 0644, IPK_ERR_PATH, IPK_OK, IPK_WARN_OUTSIDE },
+    { "dir in /media",            "./media/cryptofs/x/", '5', NULL, 0755, IPK_ERR_PATH, IPK_OK, IPK_WARN_OUTSIDE },
+    { "other package's dir",      "./usr/palm/packages/com.example.other/p.json", '0', NULL, 0644,
+      IPK_ERR_PATH, IPK_OK, IPK_WARN_OUTSIDE },
+    { "link outside own dirs",    "./etc/x", '2', "/bin/sh", 0777, IPK_ERR_PATH, IPK_ERR_PATH, 0 },
+    { "link at applications/",    "./usr/palm/applications", '2', "/tmp", 0777, IPK_ERR_PATH, IPK_ERR_PATH, 0 },
+    { "file in usr/palm",         "./usr/palm/x", '0', NULL, 0644, IPK_ERR_PATH, IPK_OK, IPK_WARN_OUTSIDE },
+    { "file as applications/",    "./usr/palm/applications", '0', NULL, 0644, IPK_ERR_PATH, IPK_ERR_PATH, 0 },
+    { "link as package dir",      "./usr/palm/applications/com.example.app2", '2', "/", 0777,
+      IPK_ERR_PATH, IPK_ERR_PATH, 0 },
+    { "../ link inside package",  "./usr/palm/applications/com.example.app/package/icon.png", '2', "../index.html",
+      0777, IPK_OK, IPK_OK, 0 },
+    { "../ link leaving package", "./usr/palm/applications/com.example.app/icon.png", '2', "../../x", 0777,
+      IPK_ERR_TYPE, IPK_OK, IPK_WARN_LINK },
+    { "absolute link in package", "./usr/palm/applications/com.example.app/etc", '2', "/etc/passwd", 0777,
+      IPK_ERR_TYPE, IPK_OK, IPK_WARN_LINK },
+    { "absolute name",            "/etc/x", '0', NULL, 0644, IPK_ERR_PATH, IPK_ERR_PATH, 0 },
+    { "dotdot name",              "./usr/palm/applications/com.example.app/../../../../etc/x", '0', NULL, 0644,
+      IPK_ERR_PATH, IPK_ERR_PATH, 0 },
+    { "setuid outside",           "./etc/x", '0', NULL, 04755, IPK_ERR_TYPE, IPK_ERR_TYPE, 0 },
+    { "device outside",           "./etc/x", '3', NULL, 0644, IPK_ERR_TYPE, IPK_ERR_TYPE, 0 },
+    { "hard link outside",        "./etc/x", '1', "usr/palm/applications/com.example.app/index.html", 0644,
+      IPK_ERR_TYPE, IPK_ERR_TYPE, 0 },
+  };
+  for (size_t i = 0; i < sizeof(dc) / sizeof(dc[0]); i++) {
+    buf t = data_tar_ok("com.example.app"), tz = {0};
+    tar_entry_raw(&t, FMT_GNU, dc[i].name, dc[i].type, dc[i].link ? dc[i].link : "", dc[i].mode, NULL, 0, NULL, 0);
+    tar_end(&t);
+    gzip_buf(&t, &tz);
+    ar_spec m[] = { {"debian-binary", NULL, &deb}, {"control.tar.gz", NULL, &c}, {"data.tar.gz", NULL, &tz} };
+    path = write_ar(m, 3);
+    char what[160];
+    snprintf(what, sizeof(what), "%s, no flags", dc[i].what);
+    expect_flags(what, path, 0, dc[i].plain, NULL, 0);
+    snprintf(what, sizeof(what), "%s, IPK_ALLOW_OUTSIDE", dc[i].what);
+    expect_flags(what, path, ALL_FLAGS, dc[i].flagged, "", dc[i].warn);
+    unlink(path); free(path);
+    free(t.p); free(tz.p);
+  }
+
+  // Writing below a link the archive made stays refused, flags or not.
+  {
+    buf t = data_tar_ok("com.example.app"), tz = {0};
+    tar_entry_raw(&t, FMT_GNU, "./usr/palm/applications/com.example.app/out", '2', "/etc", 0777, NULL, 0, NULL, 0);
+    tar_file(&t, "./usr/palm/applications/com.example.app/out/passwd", "x");
+    tar_end(&t);
+    gzip_buf(&t, &tz);
+    ar_spec m[] = { {"debian-binary", NULL, &deb}, {"control.tar.gz", NULL, &c}, {"data.tar.gz", NULL, &tz} };
+    path = write_ar(m, 3);
+    expect_flags("write through escaping link", path, ALL_FLAGS, IPK_ERR_TYPE, NULL, 0);
+    unlink(path); free(path);
+    free(t.p); free(tz.p);
+  }
+
+  // Bytes after the end of a tar archive: refused, or a warning with the flag.
+  {
+    buf t = data_tar_ok("com.example.app"), tz = {0};
+    tar_end(&t);
+    tar_file(&t, "./etc/after-the-end", "x");
+    gzip_buf(&t, &tz);
+    ar_spec m[] = { {"debian-binary", NULL, &deb}, {"control.tar.gz", NULL, &c}, {"data.tar.gz", NULL, &tz} };
+    path = write_ar(m, 3);
+    expect_flags("data after end, no flags", path, 0, IPK_ERR_FORMAT, NULL, 0);
+    expect_flags("data after end, IPK_ALLOW_OUTSIDE", path, ALL_FLAGS, IPK_OK, "", IPK_WARN_TRAILING);
+    unlink(path); free(path);
+    free(t.p); free(tz.p);
+  }
+
+  free(deb.p); free(ct.p); free(c.p); free(dt.p); free(d.p); free(pem.p); free(script.p);
+}
+
 int main(int argc, char **argv) {
   if (argc > 1) {
     for (int i = 1; i + 1 < argc; i += 2) {
@@ -550,6 +811,7 @@ int main(int argc, char **argv) {
     test_data_cases();
     test_control_cases();
     test_container_cases();
+    test_legacy_cases();
     test_stage();
   }
   printf("== %d cases, %d failed ==\n", cases, failures);
