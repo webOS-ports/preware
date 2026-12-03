@@ -2403,7 +2403,9 @@ bool do_remove(LSMessage *message, const char *package, bool replace, bool *remo
 
   // A package's prerm was confirmed by the user when the package was
   // installed (or it came in before scripts were refused); run it as opkg
-  // would.  A failing prerm stops the remove, as it always did.
+  // would.  A failing prerm stops the remove, as it always did.  Its
+  // "prerm" reply is a step, not the end: end the remove (or the replace,
+  // which goes no further) with "failed", or Preware waits for it forever.
   // Room for the longest script path around a MAXNAMLEN sized package name.
   char prerm[MAXNAMLEN+128];
   snprintf(prerm, sizeof(prerm), "/media/cryptofs/apps/var/lib/opkg/info/%s.prerm", package);
@@ -2411,6 +2413,7 @@ bool do_remove(LSMessage *message, const char *package, bool replace, bool *remo
   if (!stat(prerm, &info) && S_ISREG(info.st_mode)) {
     if (!run_package_script(message, prerm, "prerm")) {
       *removed = false;
+      if (!LSMessageRespond(message, "{\"returnValue\": false, \"stage\": \"failed\"}", &lserror)) goto error;
       return true;
     }
   }
