@@ -384,16 +384,17 @@ enyo.kind({
         
         this.setField("PackageVersion", this.currentPackage.version ? this.currentPackage.version : this.currentPackage.Version);
         
-        var updateDate = $L("Unknown");
-        if (this.currentPackage.date)
-        {
-            updateDate = new Date(parseInt(this.currentPackage.date + "000")).toDateString();
+        // Seconds since 1970 from the feed; a feed without one gives none (or 0,
+        // which showed as "Thu Jan 01 1970"): hide the field then, as setField does.
+        var updateSeconds = parseInt(this.currentPackage.date, 10);
+        if (!(updateSeconds > 0) && this.currentPackage.Source && this.currentPackage.Source !== "") {
+            try {
+                updateSeconds = parseInt(JSON.parse(this.currentPackage.Source).LastUpdated, 10);
+            } catch (e) {
+                updateSeconds = NaN;
+            }
         }
-        else if (this.currentPackage.Source && this.currentPackage.Source !== "")
-        {
-            updateDate = new Date(parseInt(JSON.parse(this.currentPackage.Source).LastUpdated + "000")).toDateString();
-        }
-        this.$.PackageLastUpdated.setContent(updateDate);
+        this.setField("PackageLastUpdated", updateSeconds > 0 ? new Date(updateSeconds * 1000).toDateString() : null);
         this.$.PackageDownloadSize.setContent(this.humanFileSize(this.currentPackage.size, true));
         
         if (this.currentPackage.versionInstalled != undefined)

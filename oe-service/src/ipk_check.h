@@ -109,6 +109,13 @@ bool ipk_control_entry_allowed(const char *name, char type, char *err, size_t er
 // by us that nobody else can write or read.  The copy, readable by us only,
 // is named <random>.ipk; its path goes to dst.  Check and install the copy,
 // not src: src may sit where others can replace it in between.
+// Check the package as ipk_check_flags(IPK_ALLOW_SCRIPTS | IPK_ALLOW_OUTSIDE)
+// does and, if it passes, return the contents of the control.tar file name
+// (e.g. "preinst") in *contents (malloc'd, the caller frees it), or NULL and
+// IPK_OK when the package has no such file.
+ipk_result ipk_read_control_file(const char *path, const char *name, char **contents, size_t *len,
+				 char *err, size_t err_len);
+
 bool ipk_stage(const char *src, const char *dir, char *dst, size_t dstlen, char *err, size_t errlen);
 
 #endif // IPK_CHECK_H_
