@@ -700,18 +700,6 @@ enyo.kind({
         return false;
     },
 
-    //whether dependencies may be taken from this package. On LuneOS only from
-    //LuneOS feeds: the default feeds (preware.LuneOSFeeds) are the legacy webOS
-    //ones, whose libraries are built for the old devices. What counts is the
-    //feed of the location that would be installed: a package in a LuneOS feed
-    //and in a default feed installs from whichever had the newer version.
-    isDependencySource: function () {
-        if (preware.Platform.isLegacy) {
-            return true;
-        }
-        return !!this.locationFeed && !preware.LuneOSFeeds.defaultFeedFor(this.locationFeed);
-    },
-
     getDependencies: function (justNeeded) {
         var returnArray = [], d, p;
 
@@ -720,8 +708,9 @@ enyo.kind({
 
                 if (preware.PackagesModel.packages.length > 0) {
                     for (p = 0; p < preware.PackagesModel.packages.length; p += 1) {
-                        if (preware.PackagesModel.packages[p].pkg === this.depends[d].pkg &&
-                                preware.PackagesModel.packages[p].isDependencySource()) {
+                        // From any feed, the legacy webOS ones included: most of their
+                        // packages are JS apps and services that work on LuneOS.
+                        if (preware.PackagesModel.packages[p].pkg === this.depends[d].pkg) {
                             //alert(preware.PackagesModel.packages[p].title);
                             //for (var t in this.depends[d]) alert(t + ': ' + this.depends[d][t]);
 
@@ -943,7 +932,7 @@ enyo.kind({
 
             preware.IPKGService.logClear();
             // call install service
-            preware.IPKGService.install(this.onInstall.bind(this, multi), this.pkg, this.filename, this.location.replace(/ /g, "%20"));
+            preware.IPKGService.install(this.onInstall.bind(this, multi), this.pkg, this.filename, this.location.replace(/ /g, "%20"), this.confirmed);
         } catch (e) {
             console.error('error in packageModel#doInstall: ' + e);
         }
@@ -965,10 +954,10 @@ enyo.kind({
 
             preware.IPKGService.logClear();
             if (preware.typeConditions.can(this.type, 'updateAsReplace')) {
-                preware.IPKGService.replace(this.onUpdate.bind(this, multi), this.pkg, this.filename, this.location.replace(/ /g, "%20"));
+                preware.IPKGService.replace(this.onUpdate.bind(this, multi), this.pkg, this.filename, this.location.replace(/ /g, "%20"), this.confirmed);
                 this.doProgressMessage({message: 'Downloading / Replacing<br />' + this.title});
             } else {
-                preware.IPKGService.install(this.onUpdate.bind(this, multi), this.pkg, this.filename, this.location.replace(/ /g, "%20"));
+                preware.IPKGService.install(this.onUpdate.bind(this, multi), this.pkg, this.filename, this.location.replace(/ /g, "%20"), this.confirmed);
             }
         } catch (e) {
             console.error('error in packageModel#doUpdate: ' + e);
@@ -1010,12 +999,73 @@ enyo.kind({
         enyo.Signals.send("onPackageRefresh");
     },
 
+    //the service refused to go on without the user's OK: show what the package
+    //does, then install again with confirmed: true, or give up.
+    askConfirm: function (payload, multi, kind) {
+        var items = [], scripts = payload.scripts || [], msg;
+        if (scripts.length) {
+            items.push($L("It runs scripts as root while it is installed and removed") + " (" +
+                enyo.dom.escape(scripts.join(", ")) + "). " +
+                $L("They can change anything on your device."));
+        }
+        if (payload.outsideFiles) {
+            items.push($L("It puts files outside its own folder") +
+                (payload.example ? " (" + $L("for example") + " " + enyo.dom.escape(payload.example) + ")" : "") + ".");
+        }
+        if (payload.linksOut) {
+            items.push($L("It has links that point outside its own folder."));
+        }
+        if (payload.trailingData) {
+            items.push($L("Its archive has extra data after its end, which is not installed."));
+        }
+        if (payload.insecureDownload) {
+            items.push($L("It was downloaded over plain http from outside your feeds, so it may have been changed on the way."));
+        }
+        // Plain paragraphs, as in Preware's other dialogs (e.g. Third-party Feed).
+        msg = "<p>" + enyo.dom.escape(this.title || this.pkg) + " " +
+            $L("needs your OK before it is installed.") + "</p><p>" +
+            items.join("</p><p>") + "</p><p>" +
+            $L("Only install it if you trust where it comes from.") + "</p>";
+        this.doProgressMessage({message: $L("Waiting for your OK")});
+        enyo.Signals.send("onPackageConfirmRequired", {
+            message: msg,
+            callback: this.confirmAnswered.bind(this, multi, kind)
+        });
+    },
+    confirmAnswered: function (multi, kind, value) {
+        var msg;
+        if (value === "ok") {
+            this.confirmed = true;
+            try {
+                if (kind === "update") {
+                    this.doUpdate(true, multi);
+                } else {
+                    this.doInstall(true, multi);
+                }
+            } finally {
+                this.confirmed = false;
+            }
+            return;
+        }
+        msg = kind === "update" ? $L("Update cancelled") : $L("Installation cancelled");
+        if (multi !== undefined) {
+            preware.PackagesModel.multiStepDone(multi, msg);
+            return;
+        }
+        this.doSimpleMessage(msg);
+    },
     onInstall: function (multi, payload) {
         var msg, msgError;
 
         try {
             // log payload for display
             preware.IPKGService.logPayload(preware.IPKGService.markFailure(payload));
+
+            // the service wants the user's OK first (scripts, files outside the app)
+            if (payload && payload.stage === "confirm") {
+                this.askConfirm(payload, multi, "install");
+                return;
+            }
 
             if (!payload) {
                 msg = $L("Error Installing: Communication Error");
@@ -1096,6 +1146,12 @@ enyo.kind({
         try {
             // log payload for display
             preware.IPKGService.logPayload(preware.IPKGService.markFailure(payload));
+
+            // the service wants the user's OK first (scripts, files outside the app)
+            if (payload && payload.stage === "confirm") {
+                this.askConfirm(payload, multi, "update");
+                return;
+            }
 
             if (!payload) {
                 msg = $L("Error Updating: Communication Error");

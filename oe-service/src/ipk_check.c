@@ -17,6 +17,7 @@
  =============================================================================*/
 
 #define _DEFAULT_SOURCE  // mkstemps
+#define _FILE_OFFSET_BITS 64  // fseeko/ftello on packages past 2 GiB on 32-bit
 
 #include "ipk_check.h"
 
@@ -127,6 +128,32 @@ static bool link_target_contained(const char *target) {
   return true;
 }
 
+// A relative link target that, resolved from the directory of the link name
+// (usr/palm/<kind>/<package>/...), stays inside the package's directory:
+// "../icon.png" from package/icon.png does, "../../x" from there does not.
+static bool link_target_within(const char *name, const char *target) {
+  if (!target || !*target || target[0] == '/') return false;
+  // Depth of the link's directory below the package's directory.
+  const char *p = name;
+  if (p[0] == '.' && p[1] == '/') p += 2;
+  int slashes = 0;
+  for (const char *q = p; *q; q++)
+    if (*q == '/' && q[1]) slashes++;
+  int depth = slashes - 4;  // usr/palm/<kind>/<package>/<link>: 4 slashes, depth 0
+  if (depth < 0) return false;
+  for (const char *q = target; *q; ) {
+    const char *e = strchr(q, '/');
+    size_t clen = e ? (size_t)(e - q) : strlen(q);
+    if (clen == 2 && q[0] == '.' && q[1] == '.') {
+      if (--depth < 0) return false;
+    }
+    else if (clen && !(clen == 1 && q[0] == '.')) depth++;
+    if (!e) break;
+    q = e + 1;
+  }
+  return true;
+}
+
 // name without leading "./", a lone "." or trailing slashes, as a new string;
 // NULL if split_name() refuses it.
 static char *canonical_name(const char *name) {
@@ -152,11 +179,17 @@ static bool is_regular(char type) {
   return type == '0' || type == '\0' || type == '7';
 }
 
+// *soft (when not NULL) is set on a refusal the caller may turn into a
+// warning: a file or directory outside the package's own directories, or a
+// link inside them whose target leads out.  Everything else is always refused.
 static ipk_result data_entry_check(const char *package, const char *name, char type,
 				   const char *linkname, unsigned long mode,
-				   char *err, size_t err_len) {
+				   char *err, size_t err_len, bool *soft) {
   char c[FIRST_COMPONENTS][COMPONENT_MAX];
   size_t n = 0;
+  bool dummy;
+  if (!soft) soft = &dummy;
+  *soft = false;
 
   if (!ipk_valid_package_name(package)) {
     set_err(err, err_len, "invalid package name %s", package);
@@ -184,7 +217,7 @@ static ipk_result data_entry_check(const char *package, const char *name, char t
   if (n >= 3 && strcmp(c[2], "applications") && strcmp(c[2], "packages") && strcmp(c[2], "services"))
     goto outside;
   if (n <= 3) {
-    if (type != '5') goto outside;
+    if (type != '5') goto hard_outside;
     return IPK_OK;
   }
 
@@ -199,7 +232,12 @@ static ipk_result data_entry_check(const char *package, const char *name, char t
   if (type == '2') {
     // A link at the package's own directory, or one that can climb out of
     // it, would let the next entry write into another package's directory.
-    if (n < 5 || !link_target_contained(linkname)) {
+    if (n < 5) {
+      set_err(err, err_len, "refusing symbolic link that leaves the package directory: %s", name);
+      return IPK_ERR_TYPE;
+    }
+    if (!link_target_contained(linkname) && !link_target_within(name, linkname)) {
+      *soft = true;
       set_err(err, err_len, "refusing symbolic link that leaves the package directory: %s", name);
       return IPK_ERR_TYPE;
     }
@@ -207,6 +245,11 @@ static ipk_result data_entry_check(const char *package, const char *name, char t
   return IPK_OK;
 
  outside:
+  // A file or directory elsewhere on the apps partition (opkg -o keeps it
+  // there) may be allowed by the caller; a link there could redirect other
+  // packages' files, so it never is.
+  if (type != '2') *soft = true;
+ hard_outside:
   set_err(err, err_len, "refusing package file outside the application's directories: %s", name);
   return IPK_ERR_PATH;
 }
@@ -214,10 +257,17 @@ static ipk_result data_entry_check(const char *package, const char *name, char t
 bool ipk_data_entry_allowed(const char *package, const char *name, char type,
 			    const char *linkname, unsigned long mode,
 			    char *err, size_t err_len) {
-  return data_entry_check(package, name, type, linkname, mode, err, err_len) == IPK_OK;
+  return data_entry_check(package, name, type, linkname, mode, err, err_len, NULL) == IPK_OK;
 }
 
-bool ipk_control_entry_allowed(const char *name, char type, char *err, size_t err_len) {
+// The maintainer scripts a package may carry when the caller allows them.
+static const char *const script_names[] = { "preinst", "postinst", "prerm", "postrm" };
+#define SCRIPT_COUNT 4
+
+// The decision for one control.tar entry.  A maintainer script is allowed only
+// with allow_scripts, as a regular file; its bit goes to *script.
+static bool control_entry_check(const char *name, char type, bool allow_scripts, unsigned *script,
+				char *err, size_t err_len) {
   char c[FIRST_COMPONENTS][COMPONENT_MAX];
   size_t n = 0;
 
@@ -229,12 +279,24 @@ bool ipk_control_entry_allowed(const char *name, char type, char *err, size_t er
   if (n == 1 && is_regular(type) && (!strcmp(c[0], "control") || !strcmp(c[0], "md5sums")))
     return true;
 
-  if (n == 1 && (!strcmp(c[0], "preinst") || !strcmp(c[0], "postinst") ||
-		 !strcmp(c[0], "prerm") || !strcmp(c[0], "postrm")))
-    set_err(err, err_len, "refusing package with a maintainer script: %s", c[0]);
-  else
-    set_err(err, err_len, "refusing package with an unexpected control file: %s", name);
+  if (n == 1) {
+    for (int i = 0; i < SCRIPT_COUNT; i++) {
+      if (strcmp(c[0], script_names[i])) continue;
+      if (allow_scripts && is_regular(type)) {
+	*script |= 1u << i;
+	return true;
+      }
+      set_err(err, err_len, "refusing package with a maintainer script: %s", c[0]);
+      return false;
+    }
+  }
+  set_err(err, err_len, "refusing package with an unexpected control file: %s", name);
   return false;
+}
+
+bool ipk_control_entry_allowed(const char *name, char type, char *err, size_t err_len) {
+  unsigned script = 0;
+  return control_entry_check(name, type, false, &script, err, err_len);
 }
 
 // ----------------------------------------------------------------------------
@@ -246,6 +308,12 @@ typedef enum { COLLECT_NONE, COLLECT_LONGNAME, COLLECT_LONGLINK, COLLECT_PAX,
 
 typedef struct {
   bool control;              // checking control.tar rather than data.tar
+  bool allow_scripts;        // control.tar: maintainer scripts are allowed
+  bool allow_outside;        // data.tar: soft refusals become warnings
+  unsigned warnings;         // IPK_WARN_* seen
+  char *example;             // the first entry that raised a warning
+  size_t example_len;
+  unsigned scripts;          // control.tar: bit i set for script_names[i]
   const char *package;       // data.tar: the package name from control
   unsigned char hdr[TAR_BLOCK];
   size_t hdr_fill;
@@ -402,13 +470,23 @@ static void check_entry(tar_state *t, char type, const char *raw_name, const cha
   for (int i = 0; i < 3 && t->result == IPK_OK; i++) {
     if (!names[i]) continue;
     if (t->control) {
-      if (!ipk_control_entry_allowed(names[i], type, t->err, t->err_len))
+      if (!control_entry_check(names[i], type, t->allow_scripts, &t->scripts, t->err, t->err_len))
 	t->result = IPK_ERR_SCRIPT;
       continue;
     }
     for (int j = 0; j < 3 && t->result == IPK_OK; j++) {
       if (j > 0 && !links[j]) continue;
-      t->result = data_entry_check(t->package, names[i], type, links[j], mode, t->err, t->err_len);
+      bool soft = false;
+      char why[512];
+      ipk_result r = data_entry_check(t->package, names[i], type, links[j], mode, why, sizeof(why), &soft);
+      if (r != IPK_OK && soft && t->allow_outside) {
+	t->warnings |= r == IPK_ERR_PATH ? IPK_WARN_OUTSIDE : IPK_WARN_LINK;
+	if (t->example && t->example_len && !t->example[0])
+	  snprintf(t->example, t->example_len, "%s", names[i]);
+	r = IPK_OK;
+      }
+      if (r != IPK_OK) set_err(t->err, t->err_len, "%s", why);
+      t->result = r;
     }
     if (t->result == IPK_OK) check_through_links(t, names[i], type);
   }
@@ -560,6 +638,11 @@ static void tar_feed(tar_state *t, const unsigned char *p, size_t len) {
       // unpacker might carry on reading after it.
       for (size_t i = 0; i < len; i++)
 	if (p[i]) {
+	  if (t->allow_outside) {
+	    // opkg (libarchive) stops at the end marker and never unpacks it.
+	    t->warnings |= IPK_WARN_TRAILING;
+	    return;
+	  }
 	  tar_fail(t, IPK_ERR_FORMAT, "data after the end of a tar archive in package%s", "");
 	  return;
 	}
@@ -728,14 +811,98 @@ static bool read_package_name(const char *control, size_t len, char *package, si
   return false;
 }
 
+// The ar members Palm's palm-package adds next to debian-binary, control and
+// data: the package signature and Palm's own install scripts.  Neither opkg
+// nor appinstalld reads them, so they are skipped rather than refused.  Any
+// other member is still refused.
+static bool inert_member(const char *name) {
+  static const char *const names[] = {
+    "cert.pem", "pubkey.pem", "signature.sha1", "pmPostInstall.script", "pmPreRemove.script"
+  };
+  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+    if (!strcmp(name, names[i])) return true;
+  return false;
+}
+
+// Where an ar member's data starts in the file, and how long it is.
+typedef struct {
+  bool present;
+  bool gzip;
+  off_t offset;
+  uint64_t size;
+} ar_member;
+
+// The name of the ar member whose header is hdr, as an unpacker sees it: GNU
+// long names ("/<offset>") are looked up in the "//" table (longnames, nlong
+// bytes), so that a member cannot hide behind one.  Returns false on a name
+// that cannot be resolved; *special is set for the GNU symbol table "/" (1)
+// and the long-name table "//" (2) themselves, and to 3 for a BSD long name
+// ("#1/<length>"), whose name is the first *bsd_len bytes of the member.
+static bool member_name(const unsigned char *hdr, const char *longnames, size_t nlong,
+			char *name, size_t name_len, int *special, size_t *bsd_len) {
+  char raw[17];
+  memcpy(raw, hdr, 16);
+  raw[16] = '\0';
+  size_t len = 16;
+  while (len && raw[len - 1] == ' ') raw[--len] = '\0';
+
+  *special = 0;
+  if (!strcmp(raw, "/")) { *special = 1; return true; }
+  if (!strcmp(raw, "//")) { *special = 2; return true; }
+  if (!strncmp(raw, "#1/", 3)) {
+    // BSD long name (Palm's packages use it for pm*.script): read by the caller.
+    char *end;
+    if (raw[3] < '0' || raw[3] > '9') return false;
+    unsigned long l = strtoul(raw + 3, &end, 10);
+    if (*end || l == 0 || l >= name_len) return false;
+    *bsd_len = (size_t)l;
+    *special = 3;
+    return true;
+  }
+  if (raw[0] == '/') {
+    char *end;
+    if (raw[1] < '0' || raw[1] > '9') return false;
+    unsigned long off = strtoul(raw + 1, &end, 10);
+    if (*end || !longnames || off >= nlong) return false;
+    const char *s = longnames + off;
+    const char *e = memchr(s, '\n', nlong - off);
+    if (!e) return false;
+    size_t l = (size_t)(e - s);
+    if (l && s[l - 1] == '/') l--;
+    if (l == 0 || l >= name_len || memchr(s, '\0', l)) return false;
+    memcpy(name, s, l);
+    name[l] = '\0';
+    return true;
+  }
+  if (len && raw[len - 1] == '/') raw[--len] = '\0';
+  if (!len || len >= name_len) return false;
+  memcpy(name, raw, len + 1);
+  return true;
+}
+
 ipk_result ipk_check(const char *path, char *package, size_t package_len,
 		     char *err, size_t err_len) {
+  return ipk_check_flags(path, 0, package, package_len, NULL, err, err_len);
+}
+
+ipk_result ipk_check_flags(const char *path, unsigned flags, char *package, size_t package_len,
+			   ipk_findings *found, char *err, size_t err_len) {
+  char *scripts = found ? found->scripts : NULL;
+  size_t scripts_len = found ? sizeof(found->scripts) : 0;
+  if (found) {
+    found->warnings = 0;
+    found->example[0] = '\0';
+  }
   ipk_result result = IPK_OK;
-  bool have_debian = false, have_control = false, have_data = false;
+  bool have_debian = false;
+  ar_member control = { 0 }, data = { 0 };
   char pkg[128] = "";
+  char *longnames = NULL;
+  size_t nlong = 0;
 
   if (err && err_len) err[0] = '\0';
   if (package && package_len) package[0] = '\0';
+  if (scripts && scripts_len) scripts[0] = '\0';
 
   FILE *f = fopen(path, "rb");
   if (!f) {
@@ -750,6 +917,9 @@ ipk_result ipk_check(const char *path, char *package, size_t package_len,
     goto out;
   }
 
+  // First pass: find the members.  palm-package writes data.tar.gz before
+  // control.tar.gz, opkg-build the other way round; both are valid, so the
+  // members are located first and checked control first below.
   for (;;) {
     unsigned char hdr[60];
     size_t got = fread(hdr, 1, 60, f);
@@ -759,13 +929,6 @@ ipk_result ipk_check(const char *path, char *package, size_t package_len,
       result = IPK_ERR_FORMAT;
       goto out;
     }
-
-    char name[17];
-    memcpy(name, hdr, 16);
-    name[16] = '\0';
-    size_t nlen = 16;
-    while (nlen && name[nlen - 1] == ' ') name[--nlen] = '\0';
-    if (nlen && name[nlen - 1] == '/') name[--nlen] = '\0';
 
     uint64_t size = 0;
     bool digits = false;
@@ -788,11 +951,71 @@ ipk_result ipk_check(const char *path, char *package, size_t package_len,
       goto out;
     }
 
-    bool is_control = !strncmp(name, "control.tar", 11);
-    bool is_data = !strncmp(name, "data.tar", 8);
-    const char *suffix = is_control ? name + 11 : is_data ? name + 8 : NULL;
+    char name[128];
+    int special;
+    size_t bsd_len = 0;
+    if (!member_name(hdr, longnames, nlong, name, sizeof(name), &special, &bsd_len)) {
+      set_err(err, err_len, "unexpected member name in package%s", "");
+      result = IPK_ERR_FORMAT;
+      goto out;
+    }
+    // ar pads by the member's whole size, BSD name included.
+    uint64_t padded = size;
+    if (special == 3) {
+      if (bsd_len > size || fread(name, 1, bsd_len, f) != bsd_len) {
+	set_err(err, err_len, "corrupt ar header in package%s", "");
+	result = IPK_ERR_FORMAT;
+	goto out;
+      }
+      name[bsd_len] = '\0';
+      // The name may be NUL-padded, but nothing may follow the padding.
+      size_t l = strlen(name);
+      for (size_t k = l; k < bsd_len; k++)
+	if (name[k]) l = 0;
+      if (l == 0) {
+	set_err(err, err_len, "unexpected member name in package%s", "");
+	result = IPK_ERR_FORMAT;
+	goto out;
+      }
+      size -= bsd_len;
+      special = 0;
+    }
 
-    if (!strcmp(name, "debian-binary")) {
+    off_t here = ftello(f);
+    if (here < 0 || (uint64_t)here > UINT64_MAX - size - 1) {
+      set_err(err, err_len, "cannot read package%s", "");
+      result = IPK_ERR_IO;
+      goto out;
+    }
+
+    if (special == 2) {
+      // The long-name table: before any member that refers to it, once.
+      if (longnames || size == 0 || size > META_MAX) {
+	set_err(err, err_len, "unexpected long-name table in package%s", "");
+	result = IPK_ERR_FORMAT;
+	goto out;
+      }
+      longnames = malloc((size_t)size);
+      if (!longnames) {
+	set_err(err, err_len, "out of memory%s", "");
+	result = IPK_ERR_IO;
+	goto out;
+      }
+      if (fread(longnames, 1, (size_t)size, f) != size) {
+	set_err(err, err_len, "truncated package%s", "");
+	result = IPK_ERR_IO;
+	goto out;
+      }
+      nlong = (size_t)size;
+    }
+    else if (special == 1) {
+      if (!skip_bytes(f, size)) {
+	set_err(err, err_len, "truncated package%s", "");
+	result = IPK_ERR_IO;
+	goto out;
+      }
+    }
+    else if (!strcmp(name, "debian-binary")) {
       char version[16];
       if (have_debian || size < 2 || size > sizeof(version) - 1 ||
 	  fread(version, 1, (size_t)size, f) != size || memcmp(version, "2.", 2)) {
@@ -802,38 +1025,36 @@ ipk_result ipk_check(const char *path, char *package, size_t package_len,
       }
       have_debian = true;
     }
-    else if (suffix) {
-      bool gzip;
-      if (!strcmp(suffix, ".gz")) gzip = true;
-      else if (!strcmp(suffix, "")) gzip = false;
-      else {
+    else if (!strncmp(name, "control.tar", 11) || !strncmp(name, "data.tar", 8)) {
+      bool is_control = name[0] == 'c';
+      const char *suffix = name + (is_control ? 11 : 8);
+      ar_member *m = is_control ? &control : &data;
+      if (strcmp(suffix, ".gz") && strcmp(suffix, "")) {
 	set_err(err, err_len, "unsupported compression in package: %s", name);
 	result = IPK_ERR_COMPRESSION;
 	goto out;
       }
-      if ((is_control && have_control) || (is_data && have_data) || (is_data && !have_control)) {
-	set_err(err, err_len, "unexpected ar member order in package: %s", name);
+      if (m->present) {
+	set_err(err, err_len, "duplicate member in package: %s", name);
 	result = IPK_ERR_FORMAT;
 	goto out;
       }
-
-      tar_state t;
-      memset(&t, 0, sizeof(t));
-      t.control = is_control;
-      t.package = pkg;
-      t.err = err;
-      t.err_len = err_len;
-      check_member(f, size, gzip, &t);
-      result = t.result;
-      if (result == IPK_OK && is_control &&
-	  !(t.control_file && read_package_name(t.control_file, t.control_len, pkg, sizeof(pkg)))) {
-	set_err(err, err_len, "no valid Package: in the package's control file%s", "");
-	result = IPK_ERR_PACKAGE;
+      m->present = true;
+      m->gzip = !strcmp(suffix, ".gz");
+      m->offset = here;
+      m->size = size;
+      if (!skip_bytes(f, size)) {
+	set_err(err, err_len, "truncated package%s", "");
+	result = IPK_ERR_IO;
+	goto out;
       }
-      tar_free(&t);
-      if (result != IPK_OK) goto out;
-      if (is_control) have_control = true;
-      else have_data = true;
+    }
+    else if (inert_member(name)) {
+      if (!skip_bytes(f, size)) {
+	set_err(err, err_len, "truncated package%s", "");
+	result = IPK_ERR_IO;
+	goto out;
+      }
     }
     else {
       set_err(err, err_len, "unexpected member in package: %s", name);
@@ -841,7 +1062,7 @@ ipk_result ipk_check(const char *path, char *package, size_t package_len,
       goto out;
     }
 
-    if ((size & 1) && !skip_bytes(f, 1)) {
+    if ((padded & 1) && !skip_bytes(f, 1)) {
       // The final padding byte may be missing; nothing follows it anyway.
       if (!feof(f)) {
 	set_err(err, err_len, "cannot read package%s", "");
@@ -852,10 +1073,48 @@ ipk_result ipk_check(const char *path, char *package, size_t package_len,
     }
   }
 
-  if (!have_debian || !have_control || !have_data) {
+  if (!have_debian || !control.present || !data.present) {
     set_err(err, err_len, "package lacks debian-binary, control or data%s", "");
     result = IPK_ERR_FORMAT;
     goto out;
+  }
+
+  // Second pass: control (for the package name and the scripts), then data.
+  for (int pass = 0; pass < 2; pass++) {
+    ar_member *m = pass ? &data : &control;
+    if (fseeko(f, m->offset, SEEK_SET)) {
+      set_err(err, err_len, "cannot read package%s", "");
+      result = IPK_ERR_IO;
+      goto out;
+    }
+    tar_state t;
+    memset(&t, 0, sizeof(t));
+    t.control = !pass;
+    t.allow_scripts = (flags & IPK_ALLOW_SCRIPTS) != 0;
+    t.allow_outside = (flags & IPK_ALLOW_OUTSIDE) != 0;
+    t.example = found ? found->example : NULL;
+    t.example_len = found ? sizeof(found->example) : 0;
+    t.package = pkg;
+    t.err = err;
+    t.err_len = err_len;
+    check_member(f, m->size, m->gzip, &t);
+    result = t.result;
+    if (result == IPK_OK && !pass) {
+      if (!(t.control_file && read_package_name(t.control_file, t.control_len, pkg, sizeof(pkg)))) {
+	set_err(err, err_len, "no valid Package: in the package's control file%s", "");
+	result = IPK_ERR_PACKAGE;
+      }
+      else if (scripts && scripts_len) {
+	for (int i = 0; i < SCRIPT_COUNT; i++) {
+	  if (!(t.scripts & (1u << i))) continue;
+	  size_t used = strlen(scripts);
+	  snprintf(scripts + used, scripts_len - used, "%s%s", used ? "," : "", script_names[i]);
+	}
+      }
+    }
+    if (found) found->warnings |= t.warnings;
+    tar_free(&t);
+    if (result != IPK_OK) goto out;
   }
 
   if (package && package_len) {
@@ -868,6 +1127,7 @@ ipk_result ipk_check(const char *path, char *package, size_t package_len,
   }
 
  out:
+  free(longnames);
   fclose(f);
   return result;
 }
