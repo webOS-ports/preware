@@ -26,6 +26,9 @@
 // The service works under /media/cryptofs/apps: run this as root on the
 // device, or on a host in its own namespaces with a tmpfs there, e.g.
 //   unshare -rm sh -c 'mount -t tmpfs none /media && ./test_confirm_scripts'
+// In such a namespace the scripts themselves cannot run: the service starts
+// them confined, through systemd-run, which needs the system's service
+// manager.  Whether a script ran is then skipped; the rest is checked.
 #include "../src/luna_methods.c"
 
 static int fails;
@@ -158,6 +161,22 @@ static bool staging_empty_of_scripts(void) {
   return empty;
 }
 
+// Whether maintainer scripts can run here: as root of the initial user
+// namespace (uid_map "0 0 4294967295"), where systemd-run reaches the
+// service manager.  "unshare -r" makes us root too, but not of that one.  A
+// kernel without user namespaces (no uid_map, as on the q25) has only that one.
+static bool scripts_can_run(void) {
+  bool initial = true;
+  FILE *f = fopen("/proc/self/uid_map", "r");
+  if (f) {
+    unsigned long inner, outer, count;
+    initial = fscanf(f, "%lu %lu %lu", &inner, &outer, &count) == 3 &&
+      inner == 0 && outer == 0 && count == 4294967295UL;
+    fclose(f);
+  }
+  return geteuid() == 0 && initial && access("/run/systemd/system", F_OK) == 0;
+}
+
 int main(void) {
   mkdirs(STAGING_DIR);
   if (chmod(STAGING_DIR, 0700)) {
@@ -219,7 +238,8 @@ int main(void) {
   unlink(marker);
   bool ok = install_checked(message, ipk, "com.example.confirm", false, package, &found);
   CHECK("install_checked returns (the replies were sent)", ok);
-  CHECK("preinst ran", access(marker, F_OK) == 0);
+  if (scripts_can_run()) CHECK("preinst ran", access(marker, F_OK) == 0);
+  else printf("[ SKIP ] preinst ran: scripts cannot run in this namespace (see the top of this file)\n");
   CHECK("failed preinst reported as its step", count_stage("preinst") == 1);
   CHECK("ends with \"failed\"", strstr(last_reply(), "\"stage\": \"failed\"") != NULL);
   CHECK("nothing installed", count_stage("identify") == 0 && count_stage("install") == 0 &&

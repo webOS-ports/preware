@@ -330,6 +330,15 @@ enyo.singleton({
             return;
         }
 
+        // On LuneOS, leave out packages that change the operating system itself
+        // (preware.Platform.systemTypes). One that is installed is still listed,
+        // from the status file, so that it can be removed.
+        if (!preware.Platform.isLegacy && !newPkg.isInstalled &&
+                preware.Platform.systemTypes.indexOf(newPkg.type) !== -1) {
+            console.log("Ignoring package because LuneOS does not install the type " + newPkg.type + ": " + newPkg.pkg);
+            return;
+        }
+
         // Filter out paid apps if desired
         if ((preware.PrefCookie.get().onlyShowFree) && (newPkg.price !== undefined) &&
                 (newPkg.price !== "0") && (newPkg.price !== "0.00")) {

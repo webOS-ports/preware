@@ -32,7 +32,6 @@
 #include <sys/wait.h>
 #include <errno.h>
 #include <spawn.h>
-#include <sys/statvfs.h>
 
 #include <json.h>
 
@@ -2161,8 +2160,6 @@ static bool do_install_package(LSMessage *message, const char *filename, const c
   return result;
 }
 
-static bool run_script_argv(LSMessage *message, const char *script, const char *stage);
-
 //
 // Write a maintainer script (from the package, or one opkg is about to delete)
 // to a file of its own in STAGING_DIR, which only root can reach, and put its
@@ -2205,37 +2202,60 @@ static bool private_script_copy_file(const char *src, char *path, size_t path_le
 }
 
 //
-// Run a package's maintainer script (opkg leaves them to us with -o) as root,
-// without a shell around it, the way opkg would: the offline root set and /
-// writable, since legacy scripts write there.  The root goes in both names:
-// webOS's ipkg set IPKG_OFFLINE_ROOT, which is what legacy feed packages use
-// (e.g. cp $IPKG_OFFLINE_ROOT/usr/lib/...), and opkg sets OPKG_OFFLINE_ROOT.
-// Replies with stage.
+// How a package's maintainer script runs: as root, but in a transient systemd
+// unit that cannot change the system.  The system is read-only there
+// (ProtectSystem=strict) except for what packages own: the apps partition,
+// the user's files, /var (settings, ls2 roles) and /run; /tmp is private.
+// Without CAP_SYS_ADMIN and the mount system calls, a script cannot remount /
+// read-write, which many legacy scripts try themselves.  LuneOS's / is
+// read-only and replaced as a whole by an update (OSTree's /usr cannot be
+// remounted at all), so a script that writes to it fails here as it would
+// there, and the install is reverted, rather than changing a system the next
+// update throws away.  "-" lets a directory be missing.  A refused mount call
+// fails with EPERM, as for any unprivileged process; the default would kill
+// the process with SIGSYS and leave a core dump for every legacy script that
+// runs "mount -o remount,rw / || true".
 //
-static bool run_package_script(LSMessage *message, const char *script, const char *stage) {
-  // Put / back the way it was afterwards: read-only, if it was.
-  struct statvfs root;
-  bool was_readonly = !statvfs("/", &root) && (root.f_flag & ST_RDONLY);
-  if (was_readonly && system("/bin/mount -o remount,rw /") != 0) {
-    fprintf(stderr, "Unable to remount / read-write\n");
-    was_readonly = false;  // nothing to undo
-  }
-  bool ran = run_script_argv(message, script, stage);
-  if (was_readonly && system("/bin/mount -o remount,ro /") != 0) {
-    fprintf(stderr, "Unable to remount / read-only again\n");
-  }
-  return ran;
+// The offline root goes in both names: webOS's ipkg set IPKG_OFFLINE_ROOT,
+// which legacy feed packages use (e.g. cp $IPKG_OFFLINE_ROOT/usr/lib/...),
+// and opkg sets OPKG_OFFLINE_ROOT.
+//
+static const char *const package_script_runner[] = {
+  "/usr/bin/systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--service-type=exec",
+  "--property=ProtectSystem=strict",
+  "--property=ReadWritePaths=-/media/cryptofs -/media/internal -/var -/run",
+  "--property=PrivateTmp=yes",
+  "--property=CapabilityBoundingSet=~CAP_SYS_ADMIN",
+  "--property=SystemCallFilter=~@mount",
+  "--property=SystemCallErrorNumber=EPERM",
+  "--setenv=IPKG_OFFLINE_ROOT=/media/cryptofs/apps",
+  "--setenv=OPKG_OFFLINE_ROOT=/media/cryptofs/apps",
+  "/bin/sh",
+};
+#define PACKAGE_SCRIPT_RUNNER_ARGS (sizeof(package_script_runner) / sizeof(package_script_runner[0]))
+
+//
+// Fill argv (PACKAGE_SCRIPT_RUNNER_ARGS + 2 entries) to run script confined.
+//
+static void package_script_argv(const char *script, char **argv) {
+  size_t i;
+  for (i = 0; i < PACKAGE_SCRIPT_RUNNER_ARGS; i++) argv[i] = (char *)package_script_runner[i];
+  argv[i++] = (char *)script;
+  argv[i] = NULL;
 }
 
-static bool run_script_argv(LSMessage *message, const char *script, const char *stage) {
+//
+// Run a package's maintainer script (opkg leaves them to us with -o), without
+// a shell around it, confined (package_script_runner).  Replies with stage.
+//
+static bool run_package_script(LSMessage *message, const char *script, const char *stage) {
   LSError lserror;
   LSErrorInit(&lserror);
 
-  char *const argv[] = { "/usr/bin/env", "IPKG_OFFLINE_ROOT=/media/cryptofs/apps",
-			 "OPKG_OFFLINE_ROOT=/media/cryptofs/apps", "/bin/sh", (char *)script, NULL };
+  char *argv[PACKAGE_SCRIPT_RUNNER_ARGS + 2];
+  package_script_argv(script, argv);
   char display[MAXLINLEN];
-  snprintf(display, sizeof(display),
-	   "IPKG_OFFLINE_ROOT=/media/cryptofs/apps OPKG_OFFLINE_ROOT=/media/cryptofs/apps /bin/sh %s", script);
+  snprintf(display, sizeof(display), "systemd-run (confined) /bin/sh %s", script);
 
   strcpy(run_command_buffer, "{\"stdOut\": [");
   if (run_argv_r(run_command_buffer, esc_buffer, buffer, false, display, argv, message, passthrough)) {

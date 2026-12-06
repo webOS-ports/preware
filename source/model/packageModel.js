@@ -1006,7 +1006,10 @@ enyo.kind({
         if (scripts.length) {
             items.push($L("It runs scripts as root while it is installed and removed") + " (" +
                 enyo.dom.escape(scripts.join(", ")) + "). " +
-                $L("They can change anything on your device."));
+                // org.webosports.service.ipkg runs them confined; legacy webOS's service does not
+                (preware.Platform.isLegacy ?
+                        $L("They can change anything on your device.") :
+                        $L("They can change your apps, settings and files, but not the system itself; a package whose scripts need that is not installed.")));
         }
         if (payload.outsideFiles) {
             items.push($L("It puts files outside its own folder") +
