@@ -304,7 +304,7 @@ bool ipk_control_entry_allowed(const char *name, char type, char *err, size_t er
 // ----------------------------------------------------------------------------
 
 typedef enum { COLLECT_NONE, COLLECT_LONGNAME, COLLECT_LONGLINK, COLLECT_PAX,
-	       COLLECT_PAX_GLOBAL, COLLECT_CONTROL } collect_kind;
+	       COLLECT_PAX_GLOBAL, COLLECT_CONTROL, COLLECT_WANT } collect_kind;
 
 typedef struct {
   bool control;              // checking control.tar rather than data.tar
@@ -330,6 +330,9 @@ typedef struct {
   size_t err_len;
   char *control_file;        // control: contents of ./control
   size_t control_len;
+  const char *want;          // control: another file to keep, e.g. "preinst"
+  char *want_file;           // its contents
+  size_t want_len;
   char **links;              // data: the symbolic links seen so far
   size_t links_len;
 } tar_state;
@@ -347,7 +350,9 @@ static void tar_free(tar_state *t) {
   free(t->pax_path);
   free(t->pax_link);
   free(t->control_file);
+  free(t->want_file);
   t->buf = t->long_name = t->long_link = t->pax_path = t->pax_link = t->control_file = NULL;
+  t->want_file = NULL;
   for (size_t i = 0; i < t->links_len; i++) free(t->links[i]);
   free(t->links);
   t->links = NULL;
@@ -559,23 +564,26 @@ static void process_header(tar_state *t) {
     check_entry(t, type, raw_name, raw_link, (unsigned long)mode);
   }
 
-  // Keep ./control from control.tar, to read the package name from it.
+  // Keep ./control from control.tar, to read the package name from it, and
+  // the file asked for (ipk_read_control_file).
   if (t->result == IPK_OK && t->control && is_regular(type)) {
     char c[FIRST_COMPONENTS][COMPONENT_MAX];
     size_t n;
     const char *nm = t->pax_path ? t->pax_path : t->long_name ? t->long_name : raw_name;
-    if (split_name(nm, c, &n) && n == 1 && !strcmp(c[0], "control")) {
-      if (t->control_file) {
-	tar_fail(t, IPK_ERR_FORMAT, "package has two control files%s", "");
+    bool is_control = split_name(nm, c, &n) && n == 1 && !strcmp(c[0], "control");
+    bool is_want = !is_control && n == 1 && t->want && !strcmp(c[0], t->want);
+    if (is_control || is_want) {
+      if (is_control ? t->control_file != NULL : t->want_file != NULL) {
+	tar_fail(t, IPK_ERR_FORMAT, "package has two copies of control file %s", c[0]);
       }
       else if (size > META_MAX) {
-	tar_fail(t, IPK_ERR_FORMAT, "oversized control file in package%s", "");
+	tar_fail(t, IPK_ERR_FORMAT, "oversized control file in package: %s", c[0]);
       }
       else {
 	free(t->buf);
 	t->buf = malloc((size_t)size + 1);
 	t->buf_len = 0;
-	t->collect = COLLECT_CONTROL;
+	t->collect = is_control ? COLLECT_CONTROL : COLLECT_WANT;
 	if (!t->buf) tar_fail(t, IPK_ERR_IO, "out of memory%s", "");
       }
     }
@@ -620,6 +628,11 @@ static void finish_collect(tar_state *t) {
   case COLLECT_CONTROL:
     t->control_file = t->buf;
     t->control_len = t->buf_len;
+    t->buf = NULL;
+    break;
+  case COLLECT_WANT:
+    t->want_file = t->buf;
+    t->want_len = t->buf_len;
     t->buf = NULL;
     break;
   default:
@@ -880,6 +893,10 @@ static bool member_name(const unsigned char *hdr, const char *longnames, size_t 
   return true;
 }
 
+static ipk_result check_package(const char *path, unsigned flags, char *package, size_t package_len,
+				ipk_findings *found, const char *want, char **want_file, size_t *want_len,
+				char *err, size_t err_len);
+
 ipk_result ipk_check(const char *path, char *package, size_t package_len,
 		     char *err, size_t err_len) {
   return ipk_check_flags(path, 0, package, package_len, NULL, err, err_len);
@@ -887,6 +904,20 @@ ipk_result ipk_check(const char *path, char *package, size_t package_len,
 
 ipk_result ipk_check_flags(const char *path, unsigned flags, char *package, size_t package_len,
 			   ipk_findings *found, char *err, size_t err_len) {
+  return check_package(path, flags, package, package_len, found, NULL, NULL, NULL, err, err_len);
+}
+
+ipk_result ipk_read_control_file(const char *path, const char *name, char **contents, size_t *len,
+				 char *err, size_t err_len) {
+  *contents = NULL;
+  *len = 0;
+  return check_package(path, IPK_ALLOW_SCRIPTS | IPK_ALLOW_OUTSIDE, NULL, 0, NULL,
+		       name, contents, len, err, err_len);
+}
+
+static ipk_result check_package(const char *path, unsigned flags, char *package, size_t package_len,
+				ipk_findings *found, const char *want, char **want_file, size_t *want_len,
+				char *err, size_t err_len) {
   char *scripts = found ? found->scripts : NULL;
   size_t scripts_len = found ? sizeof(found->scripts) : 0;
   if (found) {
@@ -1097,8 +1128,14 @@ ipk_result ipk_check_flags(const char *path, unsigned flags, char *package, size
     t.package = pkg;
     t.err = err;
     t.err_len = err_len;
+    t.want = want;
     check_member(f, m->size, m->gzip, &t);
     result = t.result;
+    if (result == IPK_OK && !pass && want_file && t.want_file) {
+      *want_file = t.want_file;
+      *want_len = t.want_len;
+      t.want_file = NULL;
+    }
     if (result == IPK_OK && !pass) {
       if (!(t.control_file && read_package_name(t.control_file, t.control_len, pkg, sizeof(pkg)))) {
 	set_err(err, err_len, "no valid Package: in the package's control file%s", "");
@@ -1127,6 +1164,12 @@ ipk_result ipk_check_flags(const char *path, unsigned flags, char *package, size
   }
 
  out:
+  // The file asked for comes only from a package that passed every check.
+  if (result != IPK_OK && want_file) {
+    free(*want_file);
+    *want_file = NULL;
+    *want_len = 0;
+  }
   free(longnames);
   fclose(f);
   return result;

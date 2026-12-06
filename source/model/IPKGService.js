@@ -223,17 +223,25 @@ enyo.singleton({
         return this.doServiceCall(callback, "getStatusFile", params);
     },
     //confirmed: the user accepted what the service's "confirm" stage listed
-    //(maintainer scripts that run as root, files outside the app's folder).
+    //(maintainer scripts that run as root, files outside the app's folder):
+    //that reply's confirmToken, which ties the OK to the package shown, or true
+    //for a service that sent none (the legacy ipkgservice never asks).
+    addConfirm: function (params, confirmed) {
+        if (confirmed) {
+            params.confirmed = true;
+            if (typeof confirmed === "string") {
+                params.confirmToken = confirmed;
+            }
+        }
+        return params;
+    },
     install: function (callback, pkg, filename, url, confirmed) {
-        var params = {
+        var params = this.addConfirm({
             subscribe: true,
             filename: filename,
             pkg: pkg, 
             url: url
-        };
-        if (confirmed) {
-            params.confirmed = true;
-        }
+        }, confirmed);
         return this.doServiceCall(callback, preware.PrefCookie.get().avoidBugs ? "installSvc" : "installCli", params);
     },
     replace: function (callback, pkg, filename, url, confirmed) {
@@ -244,9 +252,7 @@ enyo.singleton({
             filename: filename,
             url: url
         };
-        if (confirmed) {
-            params.confirmed = true;
-        }
+        this.addConfirm(params, confirmed);
         return this.doServiceCall(callback, preware.PrefCookie.get().avoidBugs ? "replaceSvc" : "replaceCli", params);
     },
     remove: function (callback, pkg) {
