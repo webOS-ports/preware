@@ -31,6 +31,7 @@
 #include <sys/select.h>
 #include <sys/wait.h>
 #include <errno.h>
+#include <time.h>
 #include <spawn.h>
 
 #include <json.h>
@@ -2074,6 +2075,92 @@ static void do_replace(LSMessage *message, const char *filename, const char *pkg
 #define STAGING_DIR "/media/cryptofs/apps/.preware-staging"
 
 //
+// A package that needs the user's OK is kept in STAGING_DIR while the
+// "confirm" reply waits for an answer, as held-<confirmToken>.ipk.  The
+// confirmed request, which sends that token back, installs this copy instead
+// of downloading the package a second time.  The token is the file's sha256
+// and check_staged() checks it again, so a copy that is not what the user was
+// shown is never taken as confirmed.  A copy nobody comes back for (the user
+// said no) is removed after HELD_MAX_AGE, at the next install or service start.
+//
+#define HELD_PREFIX "held-"
+#define HELD_MAX_AGE ((time_t)60 * 60)
+
+// The path of the copy held for sha, which must be 64 hex digits.
+static bool held_path(const char *sha, char *path, size_t path_len) {
+  if (!sha || strlen(sha) != 64 || strspn(sha, "0123456789abcdef") != 64) return false;
+  return snprintf(path, path_len, "%s/" HELD_PREFIX "%s.ipk", STAGING_DIR, sha) < (int)path_len;
+}
+
+// Remove the held copies that are older than max_age seconds.
+static void drop_held(time_t max_age) {
+  DIR *dir = opendir(STAGING_DIR);
+  if (!dir) return;
+  int fd = dirfd(dir);
+  if (fd < 0) {
+    closedir(dir);
+    return;
+  }
+  time_t now = time(NULL);
+  struct dirent *e;
+  while ((e = readdir(dir))) {
+    if (strncmp(e->d_name, HELD_PREFIX, strlen(HELD_PREFIX)) != 0) continue;
+    struct stat st;
+    if (fstatat(fd, e->d_name, &st, AT_SYMLINK_NOFOLLOW)) continue;
+    if (now - st.st_mtime >= max_age || st.st_mtime > now)
+      unlinkat(fd, e->d_name, 0);
+  }
+  closedir(dir);
+}
+
+// Keep the staged package at pathname, whose sha256 is sha, for the
+// confirmed request.  It stays at pathname too, for the caller to remove.
+static void hold_staged(const char *pathname, const char *sha) {
+  char held[MAXNAMLEN];
+  if (!held_path(sha, held, sizeof(held))) return;
+  drop_held(HELD_MAX_AGE);
+  unlink(held);
+  if (link(pathname, held))
+    fprintf(stderr, "Cannot keep %s for its confirmation: %s\n", pathname, strerror(errno));
+  else
+    // Its age counts from now, not from when it was downloaded.
+    utimensat(AT_FDCWD, held, NULL, AT_SYMLINK_NOFOLLOW);
+}
+
+//
+// For a confirmed request, take the copy held for its confirmToken: move it
+// to a staging path of its own (staged), so that no other request takes it
+// too.  False when there is none: the package is then downloaded again.
+//
+static bool take_held(LSMessage *message, char *staged, size_t staged_len) {
+  bool taken = false;
+  char held[MAXNAMLEN];
+  json_object *object = json_tokener_parse(LSMessageGetPayload(message));
+  if (!object) return false;
+  json_object *c = json_object_object_get(object, "confirmed");
+  json_object *t = json_object_object_get(object, "confirmToken");
+  if (c && json_object_is_type(c, json_type_boolean) && json_object_get_boolean(c) &&
+      t && json_object_is_type(t, json_type_string) &&
+      held_path(json_object_get_string(t), held, sizeof(held))) {
+    struct stat st;
+    if (!lstat(held, &st) && S_ISREG(st.st_mode) &&
+	snprintf(staged, staged_len, "%s/XXXXXX.ipk", STAGING_DIR) < (int)staged_len) {
+      int fd = mkstemps(staged, 4);
+      if (fd >= 0) {
+	close(fd);
+	taken = !rename(held, staged);
+	if (taken)
+	  fprintf(stderr, "Installing the copy kept for confirmation, not downloading it again\n");
+	else
+	  unlink(staged);
+      }
+    }
+  }
+  json_object_put(object);
+  return taken;
+}
+
+//
 // Download the package (or take it from /media/internal/.developer) and copy
 // it to where only root can change it; the copy's path goes to staged.
 // Returns 1 when staged, 0 when a refusal or failure was replied, -1 on a bus
@@ -2084,6 +2171,10 @@ static int fetch_and_stage(LSMessage *message, const char *filename, const char 
   LSError lserror;
   LSErrorInit(&lserror);
   *insecure = false;
+
+  drop_held(HELD_MAX_AGE);
+  // Confirmed: the package was downloaded and checked for the "confirm" reply.
+  if (take_held(message, staged, staged_len)) return 1;
 
   char pathname[MAXNAMLEN + 64];
 
@@ -2286,9 +2377,11 @@ static bool run_package_script(LSMessage *message, const char *script, const cha
 //
 // The OK holds only for the package the user was shown: the "confirm" reply
 // carries the sha256 of the staged file as confirmToken, and the request must
-// send it back.  A package downloaded again for the confirmed request that
-// differs (changed on the way, or on the server) gets a new "confirm" reply
-// with its own findings instead of being installed.
+// send it back.  The confirmed request installs the copy that was checked
+// (hold_staged), but when that copy is gone (expired, or taken by another
+// request) the package is downloaded again, and one that differs (changed on the way, or
+// on the server) gets a new "confirm" reply with its own findings instead of
+// being installed.
 //
 static bool request_confirmed(LSMessage *message, const char *token) {
   json_object *object = json_tokener_parse(LSMessageGetPayload(message));
@@ -2368,6 +2461,9 @@ static int check_staged(LSMessage *message, const char *pathname, char *package,
 	    package, found->scripts, found->warnings, insecure);
     return 1;
   }
+
+  // Kept for the confirmed request, which then need not download it again.
+  hold_staged(pathname, token);
 
   // The script names are [a-z,] only; the example comes from the package.
   char scripts_json[128] = "";
@@ -3432,6 +3528,7 @@ LSMethod luna_methods[] = {
 
 bool register_methods(LSHandle *serviceHandle, LSError lserror) {
   strcpy(device, "webOS"); strcpy(token, "konami");
+  drop_held(HELD_MAX_AGE);
   return LSRegisterCategory(serviceHandle, "/", luna_methods,
 				       NULL, NULL, &lserror);
 }

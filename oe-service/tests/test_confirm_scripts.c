@@ -15,6 +15,8 @@
 // Harness for luna_methods.c's confirm step and maintainer scripts:
 //  - the "confirm" reply carries a confirmToken (the staged file's sha256),
 //    and only a request that sends that token back is taken as confirmed;
+//  - that request installs the copy checked for the "confirm" reply, rather
+//    than downloading the package again;
 //  - a package's preinst runs before anything is installed, and a failing
 //    one ends the install with "failed";
 //  - a postrm is kept aside before the remove and dropped if the remove fails.
@@ -273,6 +275,65 @@ int main(void) {
   CHECK("postrm copy removed", ok && staging_empty_of_scripts());
   clear_replies();
 
+  // The confirmed request installs the copy that was checked for the
+  // "confirm" reply: the package is not downloaded a second time.  Shown
+  // with a file:// package that is gone by the time the OK comes.
+  char dev[] = FETCH_DEVELOPER_DIR "test-held.ipk", url[] = "file://" FETCH_DEVELOPER_DIR "test-held.ipk";
+  char staged[MAXNAMLEN], held[MAXNAMLEN];
+  bool insecure;
+  mkdirs(FETCH_DEVELOPER_DIR);
+  write_ipk(dev, "#!/bin/sh\nexit 0\n", "<html>held</html>");
+  payload = "{}";
+  r = fetch_and_stage(message, "test-held.ipk", url, staged, sizeof staged, &insecure);
+  CHECK("held: staged", r == 1);
+  r = check_staged(message, staged, package, sizeof package, &found, insecure);
+  reply_token(token, sizeof token);
+  unlink(staged);
+  CHECK("held: confirm reply", r == 0 && count_stage("confirm") == 1);
+  CHECK("held: copy kept for the OK", held_path(token, held, sizeof held) && access(held, F_OK) == 0);
+  clear_replies();
+  unlink(dev);  // a second download would now fail
+
+  snprintf(req, sizeof req, "{\"confirmed\": true, \"confirmToken\": \"%s\"}", token);
+  payload = req;
+  r = fetch_and_stage(message, "test-held.ipk", url, staged, sizeof staged, &insecure);
+  CHECK("held: confirmed request takes the kept copy", r == 1 && nreplies == 0);
+  CHECK("held: copy taken, not left behind", access(held, F_OK) != 0);
+  r = check_staged(message, staged, package, sizeof package, &found, insecure);
+  CHECK("held: the kept copy passes as confirmed", r == 1 && nreplies == 0);
+  unlink(staged);
+  clear_replies();
+
+  // Taken once only: the same OK again finds no copy, and fetches the URL.
+  r = fetch_and_stage(message, "test-held.ipk", url, staged, sizeof staged, &insecure);
+  CHECK("held: no second take", r == 0 && count_stage("failed") == 1);
+  clear_replies();
+
+  // A request without the OK, or with another token, never takes a copy.
+  write_ipk(dev, "#!/bin/sh\nexit 0\n", "<html>held</html>");
+  payload = "{}";
+  r = fetch_and_stage(message, "test-held.ipk", url, staged, sizeof staged, &insecure);
+  check_staged(message, staged, package, sizeof package, &found, insecure);
+  unlink(staged);
+  unlink(dev);
+  clear_replies();
+  payload = "{\"confirmed\": true, \"confirmToken\": \"0000000000000000000000000000000000000000000000000000000000000000\"}";
+  r = fetch_and_stage(message, "test-held.ipk", url, staged, sizeof staged, &insecure);
+  CHECK("held: wrong token takes nothing", r == 0 && access(held, F_OK) == 0);
+  clear_replies();
+  payload = "{}";
+  r = fetch_and_stage(message, "test-held.ipk", url, staged, sizeof staged, &insecure);
+  CHECK("held: unconfirmed takes nothing", r == 0 && access(held, F_OK) == 0);
+  clear_replies();
+
+  // An old copy nobody came back for is removed.
+  struct timespec old[2] = {{ .tv_sec = time(NULL) - HELD_MAX_AGE - 1 }, { .tv_sec = time(NULL) - HELD_MAX_AGE - 1 }};
+  utimensat(AT_FDCWD, held, old, 0);
+  drop_held(HELD_MAX_AGE);
+  CHECK("held: expired copy removed", access(held, F_OK) != 0);
+
+  // Copies kept by the confirm replies above.
+  drop_held(0);
   unlink(postrm);
   unlink(postrm_marker);
   unlink(marker);
