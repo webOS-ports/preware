@@ -2574,6 +2574,12 @@ static bool install_checked(LSMessage *message, const char *pathname, const char
 	   json_escape_str((char *)package));  // only read
   if (!LSMessageRespond(message, buffer, &lserror)) goto error;
 
+  // For a revert, below: whether this installs a new app or updates one.
+  char appinfo[MAXNAMLEN+128];
+  struct stat appinfo_stat;
+  snprintf(appinfo, sizeof(appinfo), "/media/cryptofs/apps/usr/palm/applications/%s/appinfo.json", package);
+  bool was_there = !stat(appinfo, &appinfo_stat);
+
   /* Install the package */
   bool installOk;
 
@@ -2615,18 +2621,33 @@ static bool install_checked(LSMessage *message, const char *pathname, const char
   /* Revert any failed installation */
 
   if (!installed) {
-    snprintf(command, MAXLINLEN,
-	     "/usr/bin/opkg -o /media/cryptofs/apps remove %s 2>&1", package);
-
-    strcpy(run_command_buffer, "{\"stdOut\": [");
-    if (run_command(command, message, appinstaller)) {
-      strcat(run_command_buffer, "], \"returnValue\": true, \"stage\": \"remove\"}");
-      if (!LSMessageRespond(message, run_command_buffer, &lserror)) goto error;
+    // appinstalld also registered the app and its services on the bus, which
+    // opkg knows nothing of: have it undo its own install.  It deletes the
+    // app's db8 data too, so not for an update, where there may be some.
+    bool reverted = false;
+    if (useSvc && !was_there) {
+      strcpy(run_command_buffer, "{\"stdOut\": [");
+      if (appinstaller_remove(message, package) == APPINSTALLER_DONE) {
+	reverted = true;
+	strcat(run_command_buffer, "], \"returnValue\": true, \"stage\": \"remove\"}");
+	if (!LSMessageRespond(message, run_command_buffer, &lserror)) goto error;
+      }
     }
-    else {
-      strcat(run_command_buffer, "]");
-      if (!report_command_failure(message, command, run_command_buffer+11, "\"stage\": \"remove\"")) goto end;
-      // Ignore any error here.
+
+    if (!reverted) {
+      snprintf(command, MAXLINLEN,
+	       "/usr/bin/opkg -o /media/cryptofs/apps remove %s 2>&1", package);
+
+      strcpy(run_command_buffer, "{\"stdOut\": [");
+      if (run_command(command, message, appinstaller)) {
+	strcat(run_command_buffer, "], \"returnValue\": true, \"stage\": \"remove\"}");
+	if (!LSMessageRespond(message, run_command_buffer, &lserror)) goto error;
+      }
+      else {
+	strcat(run_command_buffer, "]");
+	if (!report_command_failure(message, command, run_command_buffer+11, "\"stage\": \"remove\"")) goto end;
+	// Ignore any error here.
+      }
     }
 
     snprintf(command, MAXLINLEN,
