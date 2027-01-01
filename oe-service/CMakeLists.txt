@@ -66,6 +66,14 @@ if(BUILD_TESTS)
         ${GLIB2_LDFLAGS} ${LUNASERVICE2_LDFLAGS} ${MJSON_LDFLAGS} ${ZLIB_LDFLAGS} rt pthread)
     add_test(NAME remove-replies COMMAND test_remove_replies)
     set_tests_properties(remove-replies PROPERTIES SKIP_RETURN_CODE 77)
+    # How a failed install is taken back; like remove-replies.
+    add_executable(test_install_revert tests/test_install_revert.c src/ipk_check.c src/fetch.c src/luna_service.c)
+    target_include_directories(test_install_revert PRIVATE src)
+    target_compile_options(test_install_revert PRIVATE -fcommon)
+    target_link_libraries(test_install_revert
+        ${GLIB2_LDFLAGS} ${LUNASERVICE2_LDFLAGS} ${MJSON_LDFLAGS} ${ZLIB_LDFLAGS} rt pthread)
+    add_test(NAME install-revert COMMAND test_install_revert)
+    set_tests_properties(install-revert PROPERTIES SKIP_RETURN_CODE 77)
     # The confirm token and maintainer scripts; like remove-replies.
     add_executable(test_confirm_scripts tests/test_confirm_scripts.c src/ipk_check.c src/fetch.c src/luna_service.c)
     target_include_directories(test_confirm_scripts PRIVATE src)
