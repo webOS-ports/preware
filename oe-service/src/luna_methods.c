@@ -1884,6 +1884,11 @@ bool feed_download_method(LSHandle* lshandle, LSMessage *message, void *ctx) {
 // run_command().
 //
 #define APPINSTALLER_IDLE_TIMEOUT 300 // seconds without a message from appinstalld
+#define APPINSTALLER_REVERT_TIMEOUT 60 // the same, while a failed install is taken back
+
+// luna-send, through which appinstalld and the hub are reached.  A variable,
+// so that the tests can put a program of their own in its place.
+static const char *luna_send = "/usr/bin/luna-send";
 
 typedef enum {
   APPINSTALLER_DONE,      // reached doneState
@@ -1891,9 +1896,11 @@ typedef enum {
   APPINSTALLER_REFUSED    // refused outright (returnValue false before any state)
 } appinstaller_result;
 
+// idle is how long appinstalld may stay quiet, in seconds.  Without relay its
+// states are not passed on as status messages (they still go in the output).
 static appinstaller_result appinstaller_follow(LSMessage *message, const char *method,
 					       const char *payload, const char *doneState,
-					       const char *failState) {
+					       const char *failState, int idle, bool relay) {
   LSError lserror;
   LSErrorInit(&lserror);
 
@@ -1915,7 +1922,7 @@ static appinstaller_result appinstaller_follow(LSMessage *message, const char *m
     dup2(fds[1], STDOUT_FILENO);
     dup2(fds[1], STDERR_FILENO);
     close(fds[0]); close(fds[1]);
-    execl("/usr/bin/luna-send", "luna-send", "-i", uri, payload, (char *)NULL);
+    execl(luna_send, "luna-send", "-i", uri, payload, (char *)NULL);
     _exit(127);
   }
   close(fds[1]);
@@ -1931,7 +1938,7 @@ static appinstaller_result appinstaller_follow(LSMessage *message, const char *m
   while (fp && !finished) {
     // Give up if appinstalld goes quiet, rather than hang this thread.
     fd_set readable;
-    struct timeval timeout = {APPINSTALLER_IDLE_TIMEOUT, 0};
+    struct timeval timeout = {idle, 0};
     FD_ZERO(&readable);
     FD_SET(fds[0], &readable);
     if (select(fds[0] + 1, &readable, NULL, NULL, &timeout) <= 0) break;
@@ -1957,11 +1964,13 @@ static appinstaller_result appinstaller_follow(LSMessage *message, const char *m
     if (state && json_object_is_type(state, json_type_string)) {
       const char *st = json_object_get_string(state);
       anyState = true;
-      snprintf(buffer, MAXBUFLEN, "{\"returnValue\": true, \"stage\": \"status\", \"status\": \"%s\"}",
-	       json_escape_str_r(esc_buffer, MAXBUFLEN, (char *)st));
-      if (!LSMessageRespond(message, buffer, &lserror)) {
-	LSErrorPrint(&lserror, stderr);
-	LSErrorFree(&lserror);
+      if (relay) {
+	snprintf(buffer, MAXBUFLEN, "{\"returnValue\": true, \"stage\": \"status\", \"status\": \"%s\"}",
+		 json_escape_str_r(esc_buffer, MAXBUFLEN, (char *)st));
+	if (!LSMessageRespond(message, buffer, &lserror)) {
+	  LSErrorPrint(&lserror, stderr);
+	  LSErrorFree(&lserror);
+	}
       }
       if (!strcmp(st, doneState)) {
 	result = APPINSTALLER_DONE;
@@ -1995,10 +2004,11 @@ static bool appinstaller_install(LSMessage *message, const char *pkg, const char
   g_strlcpy(payload, json_object_to_json_string(params), sizeof(payload));
   json_object_put(params);
 
-  return appinstaller_follow(message, "install", payload, "installed", "install failed") == APPINSTALLER_DONE;
+  return appinstaller_follow(message, "install", payload, "installed", "install failed",
+			     APPINSTALLER_IDLE_TIMEOUT, true) == APPINSTALLER_DONE;
 }
 
-static appinstaller_result appinstaller_remove(LSMessage *message, const char *pkg) {
+static appinstaller_result appinstaller_remove(LSMessage *message, const char *pkg, int idle, bool relay) {
   json_object *params = json_object_new_object();
   json_object_object_add(params, "subscribe", json_object_new_boolean(1));
   json_object_object_add(params, "id", json_object_new_string(pkg));
@@ -2006,7 +2016,114 @@ static appinstaller_result appinstaller_remove(LSMessage *message, const char *p
   g_strlcpy(payload, json_object_to_json_string(params), sizeof(payload));
   json_object_put(params);
 
-  return appinstaller_follow(message, "remove", payload, "removed", "remove failed");
+  return appinstaller_follow(message, "remove", payload, "removed", "remove failed", idle, relay);
+}
+
+//
+// What appinstalld registers on the bus for an app it installs: a manifest
+// named after the package, which lists the role, permission, group and service
+// files written for the app and its services.  ls-hubd loads every manifest
+// there when it starts.  A variable for the tests, like luna_send.
+//
+static const char *ls2_dir = "/var/luna-service2";
+#define HUB_REPLY_TIMEOUT 10 // seconds
+
+static bool ls2_manifest(const char *package, char *path, size_t len) {
+  if (!package[0] || strchr(package, '/')) return false;
+  int n = snprintf(path, len, "%s/manifests.d/%s.json", ls2_dir, package);
+  return n > 0 && (size_t)n < len;
+}
+
+// Whether path is a file below ls2_dir: all that a manifest there may name.
+static bool ls2_own_file(const char *path) {
+  size_t n = strlen(ls2_dir);
+  return !strncmp(path, ls2_dir, n) && path[n] == '/' && !strstr(path, "/../");
+}
+
+// Have the hub drop a manifest it has loaded.  It reads the file to do so.
+static bool hub_remove_manifest(const char *manifest) {
+  json_object *params = json_object_new_object();
+  json_object_object_add(params, "path", json_object_new_string(manifest));
+  json_object_object_add(params, "prefix", json_object_new_string("/"));
+  char payload[MAXLINLEN];
+  g_strlcpy(payload, json_object_to_json_string(params), sizeof(payload));
+  json_object_put(params);
+
+  pid_t pid = fork();
+  if (pid < 0) return false;
+  if (!pid) {
+    int null = open("/dev/null", O_RDWR);
+    if (null >= 0) {
+      dup2(null, STDIN_FILENO);
+      dup2(null, STDOUT_FILENO);
+    }
+    execl(luna_send, "luna-send", "-n", "1", "luna://com.webos.service.bus/removeOneManifest",
+	  payload, (char *)NULL);
+    _exit(127);
+  }
+
+  // luna-send waits for its one reply without end: do not wait with it.
+  int status = 0;
+  for (int waited = 0; waited < HUB_REPLY_TIMEOUT * 10; waited++) {
+    pid_t done = waitpid(pid, &status, WNOHANG);
+    if (done == pid) return WIFEXITED(status) && !WEXITSTATUS(status);
+    if (done < 0 && errno != EINTR) return false;
+    struct timespec tenth = {0, 100000000};
+    nanosleep(&tenth, NULL);
+  }
+  kill(pid, SIGKILL);
+  waitpid(pid, NULL, 0);
+  return false;
+}
+
+//
+// Take an app's registration off the bus, as appinstalld's remove does, but
+// without its data: tell the hub, then delete the files the manifest lists and
+// the manifest.  For an app that is gone without appinstalld having removed
+// it.  Left in place, the manifest is loaded at every start of the hub, and
+// appinstalld cannot install the app again ("update manifest file failed").
+// Returns whether there was a registration.
+//
+static bool forget_registration(const char *package) {
+  char manifest[MAXNAMLEN+128];
+  struct stat info;
+  if (!ls2_manifest(package, manifest, sizeof(manifest)) || stat(manifest, &info)) return false;
+
+  if (!hub_remove_manifest(manifest))
+    fprintf(stderr, "The hub did not drop %s: deleting it all the same\n", manifest);
+
+  static const char *const lists[] = {
+    "roleFiles", "roleFilesPub", "roleFilesPrv", "serviceFiles",
+    "clientPermissionFiles", "apiPermissionFiles", "groupsFiles",
+  };
+  json_object *root = json_object_from_file(manifest);
+  for (size_t i = 0; root && i < sizeof(lists) / sizeof(lists[0]); i++) {
+    json_object *list = NULL;
+    if (!json_object_object_get_ex(root, lists[i], &list) ||
+	!json_object_is_type(list, json_type_array)) continue;
+    size_t count = json_object_array_length(list);
+    for (size_t j = 0; j < count; j++) {
+      json_object *entry = json_object_array_get_idx(list, j);
+      if (!entry || !json_object_is_type(entry, json_type_string)) continue;
+      const char *file = json_object_get_string(entry);
+      if (ls2_own_file(file)) unlink(file);
+      else fprintf(stderr, "Not deleting %s, named by %s\n", file, manifest);
+    }
+  }
+  if (root) json_object_put(root);
+
+  unlink(manifest);
+  return true;
+}
+
+// Whether package is installed: opkg knows it, or its app is there.
+static bool package_installed(const char *package) {
+  char path[MAXNAMLEN+128];
+  struct stat info;
+  snprintf(path, sizeof(path), "/media/cryptofs/apps/var/lib/opkg/info/%s.control", package);
+  if (!stat(path, &info)) return true;
+  snprintf(path, sizeof(path), "/media/cryptofs/apps/usr/palm/applications/%s/appinfo.json", package);
+  return !stat(path, &info);
 }
 
 static bool do_install_package(LSMessage *message, const char *filename, const char *pkg, const char *url, bool useSvc);
@@ -2574,11 +2691,13 @@ static bool install_checked(LSMessage *message, const char *pathname, const char
 	   json_escape_str((char *)package));  // only read
   if (!LSMessageRespond(message, buffer, &lserror)) goto error;
 
-  // For a revert, below: whether this installs a new app or updates one.
-  char appinfo[MAXNAMLEN+128];
-  struct stat appinfo_stat;
-  snprintf(appinfo, sizeof(appinfo), "/media/cryptofs/apps/usr/palm/applications/%s/appinfo.json", package);
-  bool was_there = !stat(appinfo, &appinfo_stat);
+  // For a revert, below: whether this installs a new package or updates one.
+  bool was_there = package_installed(package);
+
+  // A registration without its package is what an earlier revert left (or the
+  // one before a crash): appinstalld would refuse the install over it.
+  if (useSvc && !was_there && forget_registration(package))
+    fprintf(stderr, "Dropped the stale bus registration of %s\n", package);
 
   /* Install the package */
   bool installOk;
@@ -2624,10 +2743,13 @@ static bool install_checked(LSMessage *message, const char *pathname, const char
     // appinstalld also registered the app and its services on the bus, which
     // opkg knows nothing of: have it undo its own install.  It deletes the
     // app's db8 data too, so not for an update, where there may be some.
+    // Its states are not passed on: "removed" is no progress of an install.
+    // Should it go quiet, the caller waits APPINSTALLER_REVERT_TIMEOUT for
+    // the end of the install, and opkg does the work after all.
     bool reverted = false;
     if (useSvc && !was_there) {
       strcpy(run_command_buffer, "{\"stdOut\": [");
-      if (appinstaller_remove(message, package) == APPINSTALLER_DONE) {
+      if (appinstaller_remove(message, package, APPINSTALLER_REVERT_TIMEOUT, false) == APPINSTALLER_DONE) {
 	reverted = true;
 	strcat(run_command_buffer, "], \"returnValue\": true, \"stage\": \"remove\"}");
 	if (!LSMessageRespond(message, run_command_buffer, &lserror)) goto error;
@@ -2648,6 +2770,10 @@ static bool install_checked(LSMessage *message, const char *pathname, const char
 	if (!report_command_failure(message, command, run_command_buffer+11, "\"stage\": \"remove\"")) goto end;
 	// Ignore any error here.
       }
+
+      // The app is gone and opkg left its registration: an update's, or that
+      // of an install appinstalld could not take back.
+      forget_registration(package);
     }
 
     snprintf(command, MAXLINLEN,
@@ -2733,7 +2859,7 @@ bool do_remove(LSMessage *message, const char *package, bool replace, bool *remo
   bool useOpkg = true;
   if (!stat(appinfo, &info)) {
     strcpy(run_command_buffer, "{\"stdOut\": [");
-    appinstaller_result result = appinstaller_remove(message, package);
+    appinstaller_result result = appinstaller_remove(message, package, APPINSTALLER_IDLE_TIMEOUT, true);
     if (result == APPINSTALLER_DONE) {
       strcat(run_command_buffer, "], \"returnValue\": true, \"stage\": \"remove\"}");
       *removed = true;
